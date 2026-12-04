@@ -927,6 +927,13 @@
       var particleProgram = null;
       var particleAttribs = {};
       var particleUniforms = {};
+      var MAX_SHARDS = 160;          // the moon's shards of light (see "the shards of light")
+      var SHARD_FLOATS = 8;          // per shard: x, y, size, rot | seed, alpha, glimmer, tumble
+      var shardData = new Float32Array(MAX_SHARDS * SHARD_FLOATS);
+      var shardProgram = null;
+      var shardVao = null;
+      var shardBuffer = null;
+      var shardUniforms = {};
       var particles = [];
       var shockData = new Float32Array(MAX_SHOCKS * 4);
       var shocks = [];
@@ -1183,19 +1190,28 @@ uniform float uFlash;
 // The moon's cycle: x how full it is (0 the crescent, 1 full), y the flare of
 // a full moon just reached, z the halo's swell as blown dust sinks in.
 uniform vec3 uMoonCycle;
-// A streetlamp on the ride: xy its head in scene units, z how bright it is
-// now, w how present it is (0 = none, and the shader skips all of it).
+// The full moon's light cover, in pieces: xy a piece's seed on the untilted
+// unit disc, z how cracked it is (0..1), w how far it has broken away (0..1).
+uniform vec4 uMoonCells[24];
+// x: the lit share at no charge (the first crescent, or 0 once it has
+// shattered); y: the share of the cover still whole.
+uniform vec2 uMoonCrack;
+// Taps on the colourful moon: up to three chroma flares at once (CHROMA_MAX).
+// Each: xy where (scene units), z seconds since, w strength (0 = none).
+uniform vec4 uChroma[3];
+// A fire lantern on the ride: xy where it hangs, in scene units, z how
+// bright its flame is now, w how present it is (0 = none, and the shader skips all of it).
 uniform vec4 uLamp;
-// A lamp put out: 0..1, the town glow sinks and low stars come through.
+// A lantern dimmed or put out: 0..1, the town glow sinks and low stars come through.
 uniform float uSkyDark;
 // The probe's look into the trees: the creature nearest the probe point.
 // x: distance from its body, y: tree cell mod 256, z: lane code, w: kind + 4 * red.
 vec4 gCritter = vec4(1e3, 0.0, 0.0, 0.0);
 // Light from creatures' eyes, added over the canopy.
 vec3 gEyes = vec3(0.0);
-// The streetlamp's light at this pixel, worked out once in canopy().
+// The lantern's light at this pixel, worked out once in canopy().
 float gLampL = 0.0;
-const vec3 LAMP_WARM = vec3(1.0, 0.56, 0.20);
+const vec3 LAMP_WARM = vec3(1.0, 0.50, 0.16);
 // How much clear sky skyScene() found at this pixel (1 = none in the way).
 float gClear = 0.0;
 
@@ -1745,42 +1761,100 @@ vec4 critter(vec2 p, float pu, float kind, float red, float g, float lit, float 
   return vec4(col, cov);
 }
 
-// A streetlamp seen from below, like the pines: the post comes in from the
-// edge of the view, bends over the path on a short arm, and ends in a head
-// whose lens faces you. rgb: colour, a: coverage.
+// A hexagon's distance; r is the distance from its centre to a side.
+float sdHex(vec2 p, float r) {
+  const vec3 k = vec3(-0.866025404, 0.5, 0.577350269);
+  p = abs(p);
+  p -= 2.0 * min(dot(k.xy, p), 0.0) * k.xy;
+  p -= vec2(clamp(p.x, -k.z * r, k.z * r), r);
+  return length(p) * sign(p.y);
+}
+
+// A fire lantern on a tall post, seen from below like the pines: the
+// wooden post comes in from the edge of the view, an iron bracket bends
+// over the path, and the lantern hangs from it. From underneath you see its
+// six-sided roof rim, the panes lit by the flame, the iron ribs between them
+// and the dark base the candle stands on. rgb: colour, a: coverage.
 vec4 lampBody(vec2 p) {
   vec2 h = uLamp.xy;
   vec2 td = normalize(h);
   vec2 perp = vec2(-td.y, td.x);
   if (perp.y < 0.0) perp = -perp;
   float px = 2.0 / (min(uRes.x, uRes.y) * uView.z);
-  vec2 bend = h + td * 0.105 - perp * 0.055;
-  vec2 ctrl = bend - td * 0.060;
+  float fire = uLamp.z;
+  vec2 bend = h + td * 0.115 - perp * 0.060;
+  vec2 ctrl = bend - td * 0.070;
   vec2 foot = h + td * 3.2;
 
+  // The post: rough wood, thick where it comes in, thinner at the top.
   vec3 post = segT(p, foot, bend);
-  float d = post.x - mix(0.030, 0.0072, pow(post.y, 3.0));
+  float dPost = post.x - mix(0.040, 0.0120, pow(post.y, 3.0));
+  // The bracket: an iron arm curling out to the hook, and a brace under it.
+  float dIron = 1e3;
   vec2 prev = bend;
   for (int i = 1; i <= 4; i++) {
     float t = float(i) / 4.0;
     vec2 q = mix(mix(bend, ctrl, t), mix(ctrl, h, t), t);
-    d = min(d, segT(p, prev, q).x - 0.0058);
+    dIron = min(dIron, segT(p, prev, q).x - 0.0055);
     prev = q;
   }
+  vec2 armMid = mix(mix(bend, ctrl, 0.5), mix(ctrl, h, 0.5), 0.5);
+  dIron = min(dIron, segT(p, bend + td * 0.075, armMid).x - 0.0030);
+
+  // The lantern swings a little on its hook as you pass.
   vec2 u = normalize(h - ctrl);
-  vec2 v = vec2(-u.y, u.x);
-  vec2 lp = vec2(dot(p - h, u), dot(p - h, v));
-  float hd = (length(lp / vec2(0.040, 0.018)) - 1.0) * 0.018;
-  d = min(d, hd);
+  float sw = 0.07 * sin(uTime * 0.83 + h.y * 2.0);
+  vec2 c = h + perp * 0.0035 * sin(uTime * 0.83 + h.y * 2.0 + 0.6);
+  vec2 lp = p - c;
+  float cs = cos(sw), sn = sin(sw);
+  lp = vec2(dot(lp, u) * cs - dot(lp, vec2(-u.y, u.x)) * sn,
+            dot(lp, u) * sn + dot(lp, vec2(-u.y, u.x)) * cs);
+  float dRoof = sdHex(lp, 0.046);
+  float dPane = sdHex(lp, 0.036);
+  float dBase = sdHex(lp, 0.0140);
+
+  float d = min(min(dPost, dIron), dRoof);
   float cover = 1.0 - smoothstep(-px, px, d);
   if (cover <= 0.0) return vec4(0.0);
 
-  // Dark metal, with a little of its own light along the edges.
-  vec3 col = vec3(0.0065, 0.0065, 0.0075) + LAMP_WARM * 0.10 * gLampL;
-  float lens = 1.0 - smoothstep(-px, px, (length(lp / vec2(0.029, 0.0115)) - 1.0) * 0.0115);
-  float hot = exp(-dot(lp / vec2(0.020, 0.0075), lp / vec2(0.020, 0.0075)));
-  vec3 glass = vec3(0.016, 0.013, 0.010) + (LAMP_WARM * 1.5 + vec3(1.2, 1.0, 0.75) * hot * 1.4) * uLamp.z;
-  return vec4(mix(col, glass, lens), cover);
+  // Wood and iron, warmed where the flame reaches them.
+  float near = exp(-dot(p - h, p - h) / 0.010);
+  vec3 wood = vec3(0.0105, 0.0068, 0.0042) * (0.8 + 0.4 * sin(post.y * 900.0 + p.x * 40.0))
+            + LAMP_WARM * (0.022 * gLampL + 0.035 * near * fire);
+  vec3 iron = vec3(0.0060, 0.0056, 0.0058) + LAMP_WARM * (0.020 * gLampL + 0.05 * near * fire);
+  vec3 col = dIron < dPost ? iron : wood;
+
+  // Under the roof rim the iron takes the flame's light, brighter inward.
+  float rr = length(lp);
+  float rim = 1.0 - smoothstep(-px, px, dRoof);
+  vec3 roof = iron + LAMP_WARM * fire * 0.30 * smoothstep(0.053, 0.034, rr);
+  col = mix(col, roof, rim);
+
+  // The panes: the flame behind them, hottest by the base, redder when low.
+  float ang = atan(lp.y, lp.x);
+  float pane = floor((ang + 3.14159265) / 1.04719755);
+  float flick = 0.86 + 0.14 * sin(uTime * (6.0 + pane * 1.7) + pane * 2.3)
+                     * sin(uTime * 2.9 + pane);
+  float t = clamp((rr - 0.0140) / 0.024, 0.0, 1.0);
+  vec3 flame = mix(vec3(1.0, 0.22, 0.04), vec3(1.0, 0.52, 0.15), smoothstep(0.15, 0.85, fire));
+  vec3 core = vec3(1.0, 0.80, 0.45) * smoothstep(0.25, 1.0, fire);
+  vec3 glass = vec3(0.010, 0.0075, 0.0060)
+             + (flame * (1.05 - 0.65 * t) + core * 0.85 * exp(-t * 3.5)) * fire * flick;
+  float inPane = 1.0 - smoothstep(-px, px, dPane);
+  col = mix(col, glass, inPane);
+
+  // Iron: the frame round the panes, the six ribs, and the dark base.
+  float a6 = mod(ang + 0.52359878, 1.04719755) - 0.52359878;
+  float rib = rr * abs(sin(a6)) - 0.0028;
+  float frame = abs(dPane) - 0.0026;
+  float ironLine = min(rib, frame);
+  float onIron = (1.0 - smoothstep(-px, px, ironLine)) * rim;
+  vec3 ironLit = iron + LAMP_WARM * fire * 0.10 * smoothstep(0.040, 0.014, rr);
+  col = mix(col, ironLit, onIron);
+  float base = 1.0 - smoothstep(-px, px, dBase);
+  vec3 baseCol = vec3(0.0050, 0.0040, 0.0035) + LAMP_WARM * fire * 0.12 * smoothstep(0.005, 0.0140, rr);
+  col = mix(col, baseCol, base);
+  return vec4(col, cover);
 }
 
 // The ride: three lanes of pines on each side of the path. A tip only ever
@@ -2326,6 +2400,113 @@ float cloudField(vec2 c, float t) {
 #define MOON_ASHEN 0.014      // earthshine on the dark part
 const vec3 MOON_LIGHT = vec3(0.92, 0.93, 0.98);
 
+// The lit share of the disc now. MOON_PHASE is the crescent it starts from;
+// once its cover has shattered it starts from dark (uMoonCrack.x = 0).
+// Fullness moves the lit share evenly from there to full.
+float moonLitShare() {
+  return mix(uMoonCrack.x, 0.9975, uMoonCycle.x);
+}
+
+// Thin-film colours: light off a thin, energetic coating, the hue turning
+// with the film's thickness and the angle it is seen at.
+vec3 thinFilm(float t) {
+  return 0.5 + 0.5 * cos(TAU * (t + vec3(0.0, 0.33, 0.67)));
+}
+
+// The moon's surface at normal n (r: distance from the centre in radii),
+// lit to litShare; fullness eases the brightness of a whole disc.
+vec3 moonSurface(vec3 n, float r, vec3 albedo, float rough, float litShare, float fullness) {
+  float sunAngle = acos(clamp(2.0 * litShare - 1.0, -1.0, 1.0));
+  vec3 L = vec3(sin(sunAngle), 0.0, cos(sunAngle));
+  float ndl = dot(n, L);
+  // A soft, slightly ragged terminator: the highlands catch the light first.
+  float lit = smoothstep(-0.05, 0.16, ndl + (rough - 0.5) * 0.10);
+  // A new moon is dark right to its edge: no thin ring of lit limb (the
+  // terminator would otherwise trace the whole rim).
+  lit *= smoothstep(0.0, 0.06, litShare);
+  float shade = 0.38 + 0.62 * clamp(ndl * 1.7, 0.0, 1.0);
+  // A whole lit disc is far more light than a crescent: ease it down.
+  float fullEase = mix(1.0, 0.60, fullness * fullness) + 0.35 * uMoonCycle.y;
+  vec3 sun = albedo * MOON_LIGHT * lit * shade * MOON_BRIGHT * fullEase;
+  // Earthshine: dim, cool, a little brighter toward the middle of the disc.
+  vec3 ash = albedo * vec3(0.55, 0.62, 0.80) * MOON_ASHEN * (0.55 + 0.45 * n.z);
+  // A thin bright rim on the sunlit limb, the painter's touch.
+  float limb = smoothstep(0.80, 1.0, r) * lit;
+  return sun + ash * (1.0 - lit) + MOON_LIGHT * limb * (0.25 + 0.30 * uMoonCycle.z);
+}
+
+// The full moon's light cover, cracked and broken (uMoonCells). dc: the point
+// on the untilted unit disc; col: the whole lit surface there. Cracks run
+// along the borders between pieces as bright thin-film seams, and finer
+// hairlines spread through a piece as it takes damage; a cracked piece turns
+// iridescent, and a broken one shows the dark moon under it, with a thin
+// chromatic lip where the cover still holds.
+vec3 moonCover(vec2 dc, vec3 n, float r, vec3 albedo, float rough, vec3 col, float aa) {
+  float f1 = 1e3;
+  float f2 = 1e3;
+  int i1 = 0;
+  int i2 = 0;
+  for (int k = 0; k < 24; k++) {
+    vec2 s = dc - uMoonCells[k].xy;
+    float dd = dot(s, s);
+    if (dd < f1) { f2 = f1; i2 = i1; f1 = dd; i1 = k; }
+    else if (dd < f2) { f2 = dd; i2 = k; }
+  }
+  vec4 a = uMoonCells[i1];
+  vec4 b = uMoonCells[i2];
+  if (a.z + b.z + a.w + b.w < 0.001) return col;
+  float hid = float(i1);
+  // Distance to the border between this piece and the next.
+  vec2 ab = b.xy - a.xy;
+  float edge = dot(0.5 * (a.xy + b.xy) - dc, ab) / max(length(ab), 1e-4);
+  float w = max(aa * 1.3, 0.011);
+  // A crack is a gap, the dark moon showing through, with a fringe of
+  // colour where the light refracts at its edges.
+  float seamCore = 1.0 - smoothstep(0.0, w * 0.6, edge);
+  float seamFringe = 1.0 - smoothstep(w * 0.6, w * 2.6, edge);
+  float lipLine = 1.0 - smoothstep(0.0, w * 2.2, edge);
+  float phase = hash21(vec2(hid, 3.7)) + sqrt(f1) * 1.4 + dot(dc, vec2(0.7, -0.5)) + n.z * 0.9 + uTime * 0.07;
+  vec3 film = thinFilm(phase);
+  // Hairlines through a damaged piece, spreading as its damage grows.
+  float hairCore = 0.0;
+  float hairFringe = 0.0;
+  if (a.z > 0.15 && a.w < 0.999) {
+    vec2 g = dc * 7.0 + vec2(hid * 3.1, hid * 1.7);
+    vec2 gi = floor(g);
+    vec2 gf = fract(g);
+    float h1 = 8.0;
+    float h2 = 8.0;
+    for (int y = -1; y <= 1; y++) {
+      for (int x = -1; x <= 1; x++) {
+        vec2 o = vec2(float(x), float(y));
+        float dd = length(o + hash22(gi + o) * 0.9 + 0.05 - gf);
+        if (dd < h1) { h2 = h1; h1 = dd; }
+        else if (dd < h2) { h2 = dd; }
+      }
+    }
+    float hd = (h2 - h1) * 0.5 / 7.0;   // back to disc units
+    float spread = (1.0 - smoothstep(a.z - 0.12, a.z + 0.04, vnoise(g * 0.45 + hid * 5.0)))
+                 * smoothstep(0.15, 0.45, a.z) * (1.0 - a.w);
+    hairCore = (1.0 - smoothstep(0.0, w * 0.45, hd)) * spread;
+    hairFringe = (1.0 - smoothstep(w * 0.45, w * 1.8, hd)) * spread;
+  }
+  float seam = smoothstep(0.08, 0.45, max(a.z, b.z)) * (1.0 - max(a.w, b.w));
+  float bright = clamp(dot(col, vec3(0.3, 0.5, 0.2)), 0.0, 1.5);
+  vec3 under = moonSurface(n, r, albedo, rough, 0.0, 0.0);
+  // The damaged cover turns iridescent.
+  col = mix(col, col * 0.4 + film * (0.35 + 0.65 * bright) * 1.2, a.z * a.z * 0.75);
+  // Colour fringes, then the dark gaps of the cracks.
+  float fringe = max(seamFringe * seam, hairFringe * 0.8);
+  col = mix(col, col * 0.3 + film * (0.4 + 0.8 * bright), fringe * 0.85);
+  float gap = max(seamCore * seam, hairCore * 0.85);
+  col = mix(col, under + film * 0.06, gap * 0.92);
+  // Broken away: the dark moon under it.
+  if (a.w > 0.0) col = mix(col, under, a.w);
+  // The lip where the cover still holds round a hole.
+  col += thinFilm(phase + 0.25) * 1.3 * lipLine * abs(a.w - b.w);
+  return col;
+}
+
 // rgb: disc colour; a: disc coverage.
 vec4 moonDisc(vec2 q) {
   vec2 d = (q - uPointer) / MOON_R;
@@ -2333,31 +2514,27 @@ vec4 moonDisc(vec2 q) {
   float aa = 2.4 / (min(uRes.x, uRes.y) * MOON_R);
   float cover = 1.0 - smoothstep(1.0 - aa, 1.0 + aa, r);
   if (cover <= 0.0) return vec4(0.0);
+  vec2 dc = d;   // the cover's pieces lie on the untilted disc
   d = rot(MOON_TILT) * d;
   vec3 n = vec3(d, sqrt(max(0.0, 1.0 - dot(d, d))));
-  // MOON_PHASE is the crescent it starts from. Fullness moves the lit share
-  // of the disc evenly from there to full.
-  float litShare = mix(0.5 + 0.5 * cos(MOON_PHASE), 0.9975, uMoonCycle.x);
-  float sunAngle = acos(clamp(2.0 * litShare - 1.0, -1.0, 1.0));
-  vec3 L = vec3(sin(sunAngle), 0.0, cos(sunAngle));
-  float ndl = dot(n, L);
-  // A soft, slightly ragged terminator: the highlands catch the light first.
   vec2 st = n.xy / (0.55 + 0.45 * n.z);
   float rough = fbm(st * 5.5 + vec2(1.7, 4.2), 3);
-  float lit = smoothstep(-0.05, 0.16, ndl + (rough - 0.5) * 0.10);
   // Seas and highlands, foreshortened toward the limb.
   float mare = smoothstep(0.47, 0.72, fbm(st * 1.5 + vec2(3.1, 7.7), 4));
   vec3 albedo = mix(vec3(1.0, 0.975, 0.92), vec3(0.60, 0.63, 0.68), mare * 0.75);
   albedo *= 0.86 + 0.32 * (rough - 0.5);
-  float shade = 0.38 + 0.62 * clamp(ndl * 1.7, 0.0, 1.0);
-  // A whole lit disc is far more light than a crescent: ease it down.
-  float fullEase = mix(1.0, 0.60, uMoonCycle.x * uMoonCycle.x) + 0.35 * uMoonCycle.y;
-  vec3 sun = albedo * MOON_LIGHT * lit * shade * MOON_BRIGHT * fullEase;
-  // Earthshine: dim, cool, a little brighter toward the middle of the disc.
-  vec3 ash = albedo * vec3(0.55, 0.62, 0.80) * MOON_ASHEN * (0.55 + 0.45 * n.z);
-  // A thin bright rim on the sunlit limb, the painter's touch.
-  float limb = smoothstep(0.80, 1.0, r) * lit;
-  return vec4(sun + ash * (1.0 - lit) + MOON_LIGHT * limb * (0.25 + 0.30 * uMoonCycle.z), cover);
+  vec3 col = moonSurface(n, r, albedo, rough, moonLitShare(), uMoonCycle.x);
+  // Only a full moon has a cover to crack.
+  if (uMoonCycle.x > 0.97) col = moonCover(dc, n, r, albedo, rough, col, aa);
+  return vec4(col, cover);
+}
+
+// How much the moon shines now: its lit share against the first crescent,
+// times the cover still whole. Dark, it keeps only the faintest trace.
+float moonShine() {
+  float c = uMoonCrack.y;
+  float crescent = 0.5 + 0.5 * cos(MOON_PHASE);
+  return max(0.02, min(1.0, moonLitShare() / crescent) * c * (1.0 - 0.6 * (1.0 - c)));
 }
 
 // Moonlight scattered in the air around the disc, leaning toward the horns.
@@ -2369,7 +2546,43 @@ vec2 moonGlow(vec2 q) {
   float near = exp(-dist / 0.10);
   float wide = exp(-dist / 0.50);
   float flare = (1.0 + 0.9 * uPress) * (1.0 + 1.0 * uMoonCycle.x + 1.6 * uMoonCycle.y);
-  return vec2(near * (1.0 + 1.1 * uMoonCycle.z), wide) * flare * uMoonOn;
+  return vec2(near * (1.0 + 1.1 * uMoonCycle.z), wide) * flare * uMoonOn * moonShine();
+}
+
+// One chroma flare (f: an entry of uChroma), added over everything like light in a lens:
+// a soft bloom banded in thin-film colours, a spectral ring riding the tap's
+// shockwave (same speed as the moon shock, 0.82 units/s), six faint rays,
+// and ghosts along the line from the moon through the middle of the view.
+#define CHROMA_SPEED 0.82
+// Saturated thin-film colour, for light split by a lens.
+vec3 spectral(float t) {
+  vec3 f = thinFilm(t);
+  return f * f * 1.7;
+}
+vec3 chromaFlare(vec2 q, vec4 f) {
+  float t = f.z;
+  float env = smoothstep(0.0, 0.08, t) * exp(-t / 0.9);
+  vec2 d = q - f.xy;
+  float r = length(d);
+  vec3 c = spectral(r * 2.4 - t * 0.5) * exp(-r / 0.30) * 0.030;
+  // The ring: the spectrum laid across it, as light splits.
+  float ringR = MOON_R + t * CHROMA_SPEED;
+  float x = (r - ringR) / (0.045 + 0.05 * t);
+  c += spectral(0.15 - x * 0.32) * exp(-x * x * 0.7) * 0.036 * exp(-t / 1.4);
+  // Rays.
+  float rays = pow(abs(cos(atan(d.y, d.x) * 3.0 + 0.4)), 24.0);
+  c += spectral(r * 3.0 + 0.2) * rays * exp(-r / 0.22) * 0.016;
+  // Ghosts.
+  const vec4 GHOST_AT = vec4(0.55, 1.0, 1.45, 1.9);
+  const vec4 GHOST_R = vec4(0.050, 0.110, 0.035, 0.075);
+  const vec4 GHOST_HUE = vec4(0.10, 0.45, 0.75, 0.30);
+  vec2 axis = uView.xy - f.xy;
+  for (int k = 0; k < 4; k++) {
+    float gd = length(q - (f.xy + axis * GHOST_AT[k])) / GHOST_R[k];
+    float disc = (1.0 - smoothstep(0.75, 1.0, gd)) * (0.35 + 0.65 * smoothstep(0.4, 1.0, gd));
+    c += spectral(GHOST_HUE[k] + gd * 0.3) * disc * 0.010;
+  }
+  return c * env * f.w;
 }
 
 // The saucer: a flat lens of dark metal with a glass dome, lit from the
@@ -2742,6 +2955,11 @@ void main() {
   }
   col = mix(col, preOrb, uMoonOn);
 
+  // The chroma flare from a tap on the colourful moon, over everything.
+  for (int k = 0; k < 3; k++) {
+    if (uChroma[k].w > 0.0) col += chromaFlare(uv, uChroma[k]);
+  }
+
   // The lens: darker and a touch cooler toward its rim, then the housing.
   if (uScope > 0.001) {
     float rim = smoothstep(lensR * 0.55, lensR, rr) * uScope;
@@ -3008,15 +3226,41 @@ in float aSize;
 in float aBright;
 in vec2 aLook;      // x: out of focus (0..1), y: moonlit silver (0..1)
 uniform vec2 uRes;
+uniform vec2 uExt;      // viewExt(): scene units from the middle of the view to its edges
+uniform vec4 uChroma[3];   // the moon's chroma flares, as in the main shader
+uniform float uChromaReach;
 out float vBright;
 out float vTint;
 out vec2 vLook;
+out vec4 vChroma;       // rgb: the flare's colour here, a: how much of it the mote takes
 void main() {
   gl_Position = vec4(aPos * 2.0 - 1.0, 0.0, 1.0);
   gl_PointSize = max(1.5, aSize * uRes.y);
   vBright = aBright;
   vTint = fract(aSize * 317.0);
   vLook = aLook;
+  // Dust in a flare's reach takes its colours, most as its ring passes.
+  // Stacked flares blend: their colours weighted by how much each gives.
+  vec3 tint = vec3(0.0);
+  float weight = 0.0;
+  float clear = 1.0;
+  vec2 s = (aPos * 2.0 - 1.0) * uExt;
+  for (int k = 0; k < 3; k++) {
+    vec4 f = uChroma[k];
+    if (f.w <= 0.0) continue;
+    float t = f.z;
+    float r = length(s - f.xy);
+    float env = smoothstep(0.0, 0.08, t) * exp(-t / 1.4);
+    float ring = (r - 0.123 - t * 0.82) / (0.08 + 0.06 * t);
+    float reach = 1.0 - smoothstep(uChromaReach * 0.45, uChromaReach, r);
+    float amount = clamp(f.w * env * reach * (0.7 + 1.4 * exp(-ring * ring)), 0.0, 1.0);
+    float phase = r * 2.4 - t * 0.5 + vTint * 0.35;
+    vec3 film = 0.5 + 0.5 * cos(6.28318530718 * (phase + vec3(0.0, 0.33, 0.67)));
+    tint += film * film * 1.6 * amount;
+    weight += amount;
+    clear *= 1.0 - amount;
+  }
+  vChroma = weight > 0.0 ? vec4(tint / weight, 1.0 - clear) : vec4(0.0);
 }`;
 
       var particleFragmentSource = `#version 300 es
@@ -3024,6 +3268,7 @@ precision highp float;
 in float vBright;
 in float vTint;
 in vec2 vLook;
+in vec4 vChroma;
 uniform vec3 uPal[5];
 uniform float uDim;
 out vec4 fragColor;
@@ -3037,7 +3282,83 @@ void main() {
   a = mix(a, disc, vLook.x);
   vec3 c = mix(uPal[3], uPal[4], vTint * 0.65);
   c = mix(c, vec3(0.86, 0.89, 0.97), vLook.y);
-  fragColor = vec4(c, a * vBright * uDim);
+  // In the moon's chroma flare: its colours, and a little brighter.
+  c = mix(c, vChroma.rgb, vChroma.a);
+  fragColor = vec4(c, a * vBright * uDim * (1.0 + 2.2 * vChroma.a));
+}`;
+
+      // Shards of the moon's light cover: rocky chips of light, each a point
+      // sprite cut to an irregular polygon, its facets showing thin-film
+      // colours that turn as it tumbles. aA: x, y (0..1), size, spin angle;
+      // aB: seed, alpha, glimmer, tumble.
+      var shardVertexSource = `#version 300 es
+in vec4 aA;
+in vec4 aB;
+uniform vec2 uRes;
+out vec4 vB;
+out float vRot;
+out float vPx;
+void main() {
+  gl_Position = vec4(aA.xy * 2.0 - 1.0, 0.0, 1.0);
+  float px = max(2.0, aA.z * uRes.y);
+  gl_PointSize = px;
+  vPx = px;
+  vRot = aA.w;
+  vB = aB;
+}`;
+
+      var shardFragmentSource = `#version 300 es
+precision highp float;
+in vec4 vB;
+in float vRot;
+in float vPx;
+uniform float uTime;
+uniform float uDim;
+out vec4 fragColor;
+#define TAU 6.28318530718
+#define SIDES 6.0
+float h1(float n) { return fract(sin(n * 91.345) * 43758.5453); }
+vec3 thinFilm(float t) { return 0.5 + 0.5 * cos(TAU * (t + vec3(0.0, 0.33, 0.67))); }
+// Corner j of the chip, at a jittered angle (continuous in j) and radius.
+float cornerA(float seed, float j) {
+  float sector = TAU / SIDES;
+  return j * sector + (h1(seed * 13.0 + mod(j, SIDES)) - 0.5) * sector * 0.5;
+}
+float cornerR(float seed, float j) { return 0.45 + 0.50 * h1(seed * 17.0 + mod(j, SIDES)); }
+void main() {
+  vec2 d = (gl_PointCoord - 0.5) * 2.0;
+  float c = cos(vRot), s = sin(vRot);
+  d = mat2(c, -s, s, c) * d;
+  float seed = vB.x;
+  // An irregular chip: SIDES corners at jittered radii, joined straight.
+  float ang = atan(d.y, d.x);
+  if (ang < 0.0) ang += TAU;
+  float k = floor(ang / (TAU / SIDES));
+  // The jitter can move a corner past this angle: step to the right edge.
+  if (ang < cornerA(seed, k)) k -= 1.0;
+  else if (ang > cornerA(seed, k + 1.0)) k += 1.0;
+  float a0 = cornerA(seed, k);
+  float a1 = cornerA(seed, k + 1.0);
+  vec2 p0 = cornerR(seed, k) * vec2(cos(a0), sin(a0));
+  vec2 p1 = cornerR(seed, k + 1.0) * vec2(cos(a1), sin(a1));
+  k = mod(k, SIDES);
+  vec2 e = p1 - p0;
+  vec2 outN = normalize(vec2(e.y, -e.x));
+  float inside = dot(p0 - d, outN);
+  float aa = 2.5 / vPx;
+  float mask = smoothstep(0.0, aa, inside);
+  if (mask <= 0.0) discard;
+  // Each facet (a wedge from the centre) has its own tilt to the light.
+  float tilt = h1(seed * 5.0 + k);
+  float facetLight = 0.5 + 0.5 * sin(vB.w + k * 1.7 + seed * 9.0);
+  vec3 film = thinFilm(tilt * 0.8 + vB.w * 0.35 + uTime * 0.1 + length(d) * 0.6);
+  float rim = 1.0 - smoothstep(0.0, 0.16, inside);
+  float ridge = 1.0 - smoothstep(0.0, aa * 1.5, min(abs(ang - a0), abs(a1 - ang)) * length(d));
+  vec3 col = film * (0.35 + 0.65 * facetLight) * (0.7 + 0.8 * rim + 0.4 * ridge);
+  // The glimmer: a white sparkle on the facets as it breaks away.
+  float sparkle = vB.z * (0.6 + 0.4 * sin(uTime * 40.0 + seed * 30.0 + k));
+  col += vec3(1.0) * sparkle * (0.5 * facetLight + 0.6 * rim);
+  fragColor = vec4(col, mask * vB.y * uDim);
 }`;
 
 function VoidAudio() {
@@ -3834,6 +4155,9 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         particleUniforms.res = gl.getUniformLocation(particleProgram, 'uRes');
         particleUniforms.pal = gl.getUniformLocation(particleProgram, 'uPal');
         particleUniforms.dim = gl.getUniformLocation(particleProgram, 'uDim');
+        particleUniforms.ext = gl.getUniformLocation(particleProgram, 'uExt');
+        particleUniforms.chroma = gl.getUniformLocation(particleProgram, 'uChroma');
+        particleUniforms.chromaReach = gl.getUniformLocation(particleProgram, 'uChromaReach');
       } catch (err) {
         if (window.console) console.warn(err);
         particleProgram = null;
@@ -3861,6 +4185,40 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         gl.vertexAttribPointer(particleAttribs.look, 2, gl.FLOAT, false, stride, 16);
         gl.bindVertexArray(vao);
         initParticles();
+      }
+
+      // The moon's shards of light: without them the cover still breaks,
+      // only nothing flies off.
+      try {
+        var svs = compile(gl.VERTEX_SHADER, shardVertexSource);
+        var sfs = compile(gl.FRAGMENT_SHADER, shardFragmentSource);
+        shardProgram = gl.createProgram();
+        gl.attachShader(shardProgram, svs);
+        gl.attachShader(shardProgram, sfs);
+        gl.linkProgram(shardProgram);
+        gl.deleteShader(svs);
+        gl.deleteShader(sfs);
+        if (!gl.getProgramParameter(shardProgram, gl.LINK_STATUS)) {
+          throw new Error(gl.getProgramInfoLog(shardProgram) || 'shard link error');
+        }
+        shardUniforms.res = gl.getUniformLocation(shardProgram, 'uRes');
+        shardUniforms.time = gl.getUniformLocation(shardProgram, 'uTime');
+        shardUniforms.dim = gl.getUniformLocation(shardProgram, 'uDim');
+        var shardA = gl.getAttribLocation(shardProgram, 'aA');
+        var shardB = gl.getAttribLocation(shardProgram, 'aB');
+        shardVao = gl.createVertexArray();
+        gl.bindVertexArray(shardVao);
+        shardBuffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, shardBuffer);
+        gl.bufferData(gl.ARRAY_BUFFER, shardData, gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(shardA);
+        gl.vertexAttribPointer(shardA, 4, gl.FLOAT, false, SHARD_FLOATS * 4, 0);
+        gl.enableVertexAttribArray(shardB);
+        gl.vertexAttribPointer(shardB, 4, gl.FLOAT, false, SHARD_FLOATS * 4, 16);
+        gl.bindVertexArray(vao);
+      } catch (err) {
+        if (window.console) console.warn(err);
+        shardProgram = null;
       }
 
       // The wind field needs float render targets; without them the sky
@@ -3987,6 +4345,9 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         glint: gl.getUniformLocation(program, 'uGlint'),
         flash: gl.getUniformLocation(program, 'uFlash'),
         moonCycle: gl.getUniformLocation(program, 'uMoonCycle'),
+        moonCells: gl.getUniformLocation(program, 'uMoonCells'),
+        moonCrack: gl.getUniformLocation(program, 'uMoonCrack'),
+        chroma: gl.getUniformLocation(program, 'uChroma'),
         lamp: gl.getUniformLocation(program, 'uLamp'),
         skyDark: gl.getUniformLocation(program, 'uSkyDark')
       };
@@ -4497,6 +4858,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         if (atMoon) {
           moonBreathLife = Math.max(MOON_BREATH_LIFE, moonBreath > 0.3 ? moonBreathLife : 0);
           moonBreath = 1;
+          startChroma(x, y);
         }
         var base = Math.random() * Math.PI * 2;
         for (var i = 0; i < 3; i++) {
@@ -4995,7 +5357,8 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
             lit: 0,
             steer: 0,     // until this time it counts as dust you blew
             sink: 0,      // 0..1 while it sinks into the moon
-            sinkA: 0      // where on the rim, as an angle from the moon's centre
+            sinkA: 0,     // where on the rim, as an angle from the moon's centre
+            sinkR: 1.035  // and how far out, in moon radii (a strike on the face is inside)
           });
         }
       }
@@ -5242,7 +5605,8 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         var skyOn = skyAmount > 0.001;
         // The steady wind comes and goes in long, slow breaths.
         var windBreath = 0.55 + 0.45 * Math.sin(time * 0.13) * Math.sin(time * 0.051 + 1.3) + 0.25;
-        var moonLight = moonMode && skyOn ? moonAmount : 0;
+        var moonLight = moonMode && skyOn ? moonAmount * moonShine() : 0;
+        var breakable = moonBreakable();
         var moonGlowUp = 1 + 0.45 * moonShown;
         var lampNow = lamp && skyOn ? lampLightNow() * rideAmount : 0;
         var lampAt = lampNow > 0 ? lampHead() : null;
@@ -5257,9 +5621,10 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
               respawnMote(p);
             } else {
               // Just outside the rim, so it shows against the sky and not
-              // lost in the bright limb.
-              p.x = (pointer.x + Math.cos(p.sinkA) * MOON_R * 1.035) / (2.0 * ext.x) + 0.5;
-              p.y = (pointer.y + Math.sin(p.sinkA) * MOON_R * 1.035) / (2.0 * ext.y) + 0.5;
+              // lost in the bright limb; a strike on the full moon's cover
+              // sparks where it landed on the face.
+              p.x = (pointer.x + Math.cos(p.sinkA) * MOON_R * p.sinkR) / (2.0 * ext.x) + 0.5;
+              p.y = (pointer.y + Math.sin(p.sinkA) * MOON_R * p.sinkR) / (2.0 * ext.y) + 0.5;
               p.vx = 0;
               p.vy = 0;
               p.lit = 1;
@@ -5454,11 +5819,40 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
             if (moonLight > 0) {
               var mdist = Math.hypot(psx - pointer.x, psy - pointer.y);
               p.lit = moonLight * moonGlowUp * Math.exp(-Math.max(0, mdist - MOON_R) / MOTE_MOON_REACH);
+              // The full moon's cover: any mote that comes in across the rim
+              // fast enough (against the moon's own motion) strikes the face
+              // a way in along its path, cracks it there and sparks out.
+              // Dust already behind the moon, or thrown out from it, does not.
+              if (breakable && !p.blur && mdist < MOON_R &&
+                  Math.hypot(px - (pointer.x - moonVel.x * dt), py - (pointer.y - moonVel.y * dt)) >= MOON_R) {
+                var rvx = p.vx - moonVel.x;
+                var rvy = p.vy - moonVel.y;
+                var rs = Math.hypot(rvx, rvy);
+                if (rs > CRACK_MIN) {
+                  var hux = rvx / rs;
+                  var huy = rvy / rs;
+                  var hex = (psx - pointer.x) / MOON_R;
+                  var hey = (psy - pointer.y) / MOON_R;
+                  var chord = Math.max(0, -2 * (hex * hux + hey * huy));
+                  var into = chord * (0.04 + 0.5 * Math.pow(Math.random(), 2));
+                  var hx = hex + hux * into;
+                  var hy = hey + huy * into;
+                  moonHit(hx, hy, rs, hux, huy);
+                  p.sink = 1e-4;
+                  p.sinkA = Math.atan2(hy, hx);
+                  p.sinkR = Math.max(0.05, Math.min(0.97, Math.hypot(hx, hy)));
+                  p.flash = 0;
+                  p.energy = 0;
+                  breakable = moonBreakable();
+                  continue;
+                }
+              }
               // Dust you blew that reaches the disc sinks into the moon where
               // it crossed the rim. Anything else passes behind (uploadParticles).
               if (drinks && !p.blur && p.steer > time && mdist < MOON_R) {
                 p.sink = 1e-4;
                 p.sinkA = Math.atan2(psy - pointer.y, psx - pointer.x);
+                p.sinkR = 1.035;
                 p.flash = 0;
                 p.energy = 0;
                 moonSip();
@@ -5586,9 +5980,52 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         gl.uniform3fv(particleUniforms.pal, particlePalette);
         // Mote brightness under the sky is worked out per mote (MOTE_*).
         gl.uniform1f(particleUniforms.dim, 1 - scopeAmount);
+        var pext = viewExt();
+        gl.uniform2f(particleUniforms.ext, pext.x, pext.y);
+        gl.uniform4fv(particleUniforms.chroma, chromaUniform());
+        gl.uniform1f(particleUniforms.chromaReach, CHROMA_REACH);
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
         gl.drawArrays(gl.POINTS, 0, activeParticles * 3);
+        gl.disable(gl.BLEND);
+        gl.bindVertexArray(vao);
+      }
+
+      // The moon's shards of light, over the dust, in front of the moon.
+      function drawShards() {
+        if (!shardProgram || !shardVao || !shards.length) return;
+        if (scopeAmount > 0.995) return;
+        var cw = Math.max(1, canvas.width);
+        var ch = Math.max(1, canvas.height);
+        var ext = viewExt();
+        var pxPerUnit = Math.min(cw, ch) * 0.5;
+        var n = 0;
+        for (var i = 0; i < shards.length; i++) {
+          var s = shards[i];
+          var alpha = shardAlpha(s);
+          if (alpha <= 0.002) continue;
+          var at = n * SHARD_FLOATS;
+          shardData[at] = s.x / (2.0 * ext.x) + 0.5;
+          shardData[at + 1] = s.y / (2.0 * ext.y) + 0.5;
+          shardData[at + 2] = s.r * 2.0 * pxPerUnit / ch;
+          shardData[at + 3] = s.rot;
+          shardData[at + 4] = s.seed;
+          shardData[at + 5] = alpha * (stillMode ? 0.6 : 1.0);
+          shardData[at + 6] = s.age < SHARD_GLIMMER ? 1 - s.age / SHARD_GLIMMER * 0.5 : Math.max(0, 0.5 - (s.age - SHARD_GLIMMER) / 0.3);
+          shardData[at + 7] = s.tumble;
+          n++;
+        }
+        if (!n) return;
+        gl.useProgram(shardProgram);
+        gl.bindVertexArray(shardVao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, shardBuffer);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, shardData, 0, n * SHARD_FLOATS);
+        gl.uniform2f(shardUniforms.res, cw, ch);
+        gl.uniform1f(shardUniforms.time, time);
+        gl.uniform1f(shardUniforms.dim, (1 - scopeAmount) * skyAmount);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
+        gl.drawArrays(gl.POINTS, 0, n);
         gl.disable(gl.BLEND);
         gl.bindVertexArray(vao);
       }
@@ -6611,18 +7048,23 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
       // ---- the moon's cycle ----
       // Dust you blow into the moon sinks into it with a spark on the rim, and
       // each mote waxes it a little from its crescent. Dust that only drifts
-      // there passes behind it. Full, it has its moment, holds for a while,
-      // then wanes back on its own.
+      // there passes behind it. Full, it has its moment and stays full: now
+      // its light is a thin cover over a dark moon, and dust that strikes it
+      // cracks that cover (see "the moon's light cover" below). Broken away,
+      // it leaves the dark moon, which blown dust lights up again.
       var MOON_SIP = 0.0035;         // one mote's share of the cycle, at 1200 motes on a 4:3 view
       var MOON_GULP = 0.10;          // the most of the cycle it takes in at once; it refills over 4 s
       var STEER_HOLD = 1.6;          // seconds a mote still counts as blown after your wind lets it go
       var MOON_SINK = 0.7;           // seconds a sinking mote's spark lasts
-      var MOON_FULL_HOLD = 20;       // scene seconds it stays full
-      var MOON_WANE = 90;            // scene seconds from full back to the crescent
+      var MOON_FULL_GRACE = 2.5;     // scene seconds after full before anything can crack it
+      var MOON_DARK_REST = 5;        // scene seconds the dark moon rests before dust can light it again
+      var moonRestUntil = -1;
+      var MOON_CRESCENT = 0.5 + 0.5 * Math.cos(2.05); // lit share of the first crescent (shader MOON_PHASE)
       var moonCharge = 0;
       var moonShown = 0;             // moonCharge, eased, as drawn
-      var moonFullUntil = -1;
-      var moonWaning = false;
+      var moonFull = false;
+      var moonGraceUntil = -1;
+      var moonBase = MOON_CRESCENT;  // lit share at no charge: the crescent, or 0 once it has shattered
       var moonFlare = 0;
       var moonSipGlow = 0;           // the halo's brief swell as dust sinks in
       var moonThirst = MOON_GULP;    // how much it can take in right now
@@ -6631,15 +7073,19 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
       // Can the moon take in dust now? Not while held, not while full, and
       // not past one gulp at a time: the rest of a big stroke passes behind.
       function moonDrinks() {
-        return !moonGrab && moonFullUntil < 0 && moonThirst > 0 && moonMode && moonAmount > 0.9 && skyAmount > 0.9 && scopeAmount < 0.5;
+        return !moonGrab && !moonFull && time >= moonRestUntil && moonThirst > 0 && moonMode && moonAmount > 0.9 && skyAmount > 0.9 && scopeAmount < 0.5;
+      }
+
+      // Thinner dust (fewer motes, or a taller screen) brings fewer motes per
+      // stroke, so each is worth more: a stroke does the same anywhere.
+      function moteWorth() {
+        var e = viewExt();
+        var density = activeParticles / (4 * e.x * e.y);
+        return clamp(225 / density, 0.5, 8);
       }
 
       function moonSip() {
-        // Thinner dust (fewer motes, or a taller screen) brings fewer motes
-        // per stroke, so each is worth more: a stroke fills the same anywhere.
-        var e = viewExt();
-        var density = activeParticles / (4 * e.x * e.y);
-        var gain = MOON_SIP * clamp(225 / density, 0.5, 8);
+        var gain = MOON_SIP * moteWorth();
         moonThirst -= gain;
         moonCharge = Math.min(1, moonCharge + gain);
         moonSipGlow = Math.min(1, moonSipGlow + 0.22);
@@ -6653,8 +7099,9 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
 
       function fullMoon() {
         moonCharge = 1;
-        moonFullUntil = time + MOON_FULL_HOLD;
-        moonWaning = false;
+        moonFull = true;
+        moonGraceUntil = time + MOON_FULL_GRACE;
+        resetMoonCells();
         moonFlare = 1;
         moonPaid = 10;
         addShock(pointer.x, pointer.y, 0.95, MOON_SHOCK_REACH);
@@ -6670,40 +7117,367 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         moonFlare *= Math.exp(-dt / 1.6);
         moonSipGlow *= Math.exp(-dt / 0.5);
         moonThirst = Math.min(MOON_GULP, moonThirst + MOON_GULP / 4 * dt);
-        if (moonFullUntil >= 0) {
-          if (time >= moonFullUntil) {
-            moonFullUntil = -1;
-            moonWaning = true;
-          }
-        } else if (moonWaning) {
-          moonCharge -= dt / MOON_WANE;
-          if (moonCharge <= 0) {
-            moonCharge = 0;
-            moonWaning = false;
-          }
-          // What the moon has lost can be earned again.
-          moonPaid = Math.min(moonPaid, Math.floor(moonCharge * 10 + 1e-6));
-        }
         moonShown += (moonCharge - moonShown) * Math.min(1, dt * 2.5);
+        updateMoonCells(dt);
       }
 
-      // ---- the streetlamp ----
-      // A rare sight on the ride. It warms the pines and creatures around it
-      // until you photograph it dark; for a while after, the sky is darker too.
+      // ---- the moon's light cover ----
+      // A full moon's light is a thin, bright cover over a dark moon, laid in
+      // MOON_CELLS pieces (a Voronoi of fixed seeds over the disc, drawn in
+      // moonDisc). Any mote that strikes the disc fast enough, relative to the
+      // moon, cracks the piece it hits and a little of those around it; slow
+      // drift only nibbles. A cracked piece goes iridescent, and once it is
+      // damaged through it breaks away as shards of light (the shards, below)
+      // and shows the dark moon under it. When little of the cover is left the
+      // rest crumbles, and the dark moon waits for blown dust to light it.
+      var MOON_CELLS = 24;           // keep in step with the shader's uMoonCells[24]
+      var CRACK_MIN = 0.03;          // scene units/s: slower strikes pass behind, as before
+      var CRACK_GAIN = 0.22;         // damage per strike at 1 unit/s; it grows with speed
+      var CRACK_SPREAD = 0.35;       // share of a strike's damage the pieces around it take
+      var CRACK_CREEP = 0.05;        // per s: badly cracked pieces creep into their neighbours
+      var SHATTER_AT = 0.2;          // share of cover left when the rest crumbles
+      var moonCells = [];            // { x, y, dmg, broken, gone, nb: [indices] }
+      var moonCellData = new Float32Array(MOON_CELLS * 4);
+      var moonIntact = 1;            // share of the cover still whole
+      var moonCrumbleAt = -1;        // while the rest crumbles: when the next piece goes
+      var moonDarkAt = -1;           // when the last piece has gone: then the dark moon
+
+      // Fixed seeds, spread evenly (best of several candidates each) over the
+      // untilted unit disc, so the same pieces every time.
+      (function buildMoonCells() {
+        var s = 0x5eed1e;
+        function rnd() {
+          s = (s + 0x6D2B79F5) | 0;
+          var t = Math.imul(s ^ (s >>> 15), 1 | s);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        }
+        for (var i = 0; i < MOON_CELLS; i++) {
+          var best = null;
+          var bestD = -1;
+          for (var c = 0; c < 24; c++) {
+            var a = rnd() * Math.PI * 2;
+            var r = 0.94 * Math.sqrt(rnd());
+            var x = Math.cos(a) * r;
+            var y = Math.sin(a) * r;
+            var dmin = 9;
+            for (var j = 0; j < moonCells.length; j++) {
+              dmin = Math.min(dmin, Math.hypot(x - moonCells[j].x, y - moonCells[j].y));
+            }
+            // The rim counts as a neighbour too, so pieces reach it evenly.
+            dmin = Math.min(dmin, (1.0 - r) * 1.6 + 0.02);
+            if (dmin > bestD) { bestD = dmin; best = { x: x, y: y }; }
+          }
+          moonCells.push({ x: best.x, y: best.y, dmg: 0, broken: 0, gone: false, nb: [] });
+        }
+        var reach = 1.7 * Math.sqrt(Math.PI / MOON_CELLS);
+        for (var m = 0; m < MOON_CELLS; m++) {
+          for (var n = 0; n < MOON_CELLS; n++) {
+            if (m !== n && Math.hypot(moonCells[m].x - moonCells[n].x, moonCells[m].y - moonCells[n].y) < reach) moonCells[m].nb.push(n);
+          }
+        }
+      })();
+
+      function resetMoonCells() {
+        for (var i = 0; i < MOON_CELLS; i++) {
+          moonCells[i].dmg = 0;
+          moonCells[i].broken = 0;
+          moonCells[i].gone = false;
+        }
+        moonIntact = 1;
+        moonCrumbleAt = -1;
+        moonDarkAt = -1;
+      }
+
+      function nearestMoonCell(dx, dy) {
+        var best = 0;
+        var bd = 1e9;
+        for (var i = 0; i < MOON_CELLS; i++) {
+          var d = (dx - moonCells[i].x) * (dx - moonCells[i].x) + (dy - moonCells[i].y) * (dy - moonCells[i].y);
+          if (d < bd) { bd = d; best = i; }
+        }
+        return best;
+      }
+
+      // Can dust crack the moon right now?
+      function moonBreakable() {
+        return moonFull && time > moonGraceUntil && moonDarkAt < 0 && moonMode && moonAmount > 0.9 && skyAmount > 0.9 && scopeAmount < 0.5;
+      }
+
+      // A strike at (dx, dy) on the disc (in moon radii from its centre), at
+      // relSpeed, travelling along (dirX, dirY).
+      function moonHit(dx, dy, relSpeed, dirX, dirY) {
+        var hurt = CRACK_GAIN * relSpeed * moteWorth();
+        var i = nearestMoonCell(dx, dy);
+        var c = moonCells[i];
+        if (c.gone) {
+          // It struck the dark moon through a hole: the edges round it feel it.
+          hurt *= 0.5;
+        } else {
+          c.dmg += hurt;
+        }
+        for (var k = 0; k < c.nb.length; k++) {
+          var nb = moonCells[c.nb[k]];
+          if (!nb.gone) nb.dmg += hurt * CRACK_SPREAD;
+        }
+        for (var m = 0; m < MOON_CELLS; m++) {
+          if (!moonCells[m].gone && moonCells[m].dmg >= 1) breakMoonCell(m, dirX, dirY);
+        }
+      }
+
+      function breakMoonCell(i, dirX, dirY) {
+        var c = moonCells[i];
+        if (c.gone) return;
+        c.gone = true;
+        c.dmg = 1;
+        spawnShards(c, dirX, dirY);
+        var left = 0;
+        for (var m = 0; m < MOON_CELLS; m++) if (!moonCells[m].gone) left++;
+        moonIntact = left / MOON_CELLS;
+        audio.dust(scenePan(pointer.x), 0.35, false);
+        try { if (navigator.vibrate) navigator.vibrate(6); } catch (err) { /* optional */ }
+        if (moonIntact <= 0) {
+          moonDarkAt = time + 0.35;
+        } else if (moonIntact < SHATTER_AT && moonCrumbleAt < 0) {
+          moonCrumbleAt = time + 0.12;
+        }
+      }
+
+      // The cover is gone: a dark moon, waiting for dust to light it again.
+      function moonDark() {
+        resetMoonCells();
+        moonFull = false;
+        moonCharge = 0;
+        moonShown = 0;
+        moonBase = 0;
+        moonPaid = 0;
+        moonThirst = MOON_GULP;
+        // The dark moon rests a while: dust that reaches it meanwhile passes behind.
+        moonRestUntil = time + MOON_DARK_REST;
+        addShock(pointer.x, pointer.y, 0.55, MOON_SHOCK_REACH);
+        impulseParticles(pointer.x, pointer.y, 0.6, reduceMotion ? 0.2 : 0.45);
+        audio.aperture('dark', scenePan(pointer.x), 0.8);
+        try { if (navigator.vibrate) navigator.vibrate([20, 40, 30]); } catch (err) { /* optional */ }
+      }
+
+      function updateMoonCells(dt) {
+        if (!moonFull) return;
+        // A broken piece falls away quickly as its shards fly.
+        for (var i = 0; i < MOON_CELLS; i++) {
+          var c = moonCells[i];
+          if (c.gone) c.broken = Math.min(1, c.broken + dt / 0.15);
+        }
+        // Bad cracks creep on into the pieces around them, but on their own
+        // never quite break them.
+        if (time > moonGraceUntil && moonDarkAt < 0) {
+          for (var m = 0; m < MOON_CELLS; m++) {
+            var a = moonCells[m];
+            if (a.gone || a.dmg < 0.5) continue;
+            for (var k = 0; k < a.nb.length; k++) {
+              var b = moonCells[a.nb[k]];
+              var cap = Math.min(0.95, a.dmg * 0.6);
+              if (!b.gone && b.dmg < cap) b.dmg = Math.min(cap, b.dmg + CRACK_CREEP * (a.dmg - 0.5) * dt);
+            }
+          }
+        }
+        // Little left: the rest crumbles, worst cracked first.
+        if (moonCrumbleAt >= 0 && time >= moonCrumbleAt) {
+          var worst = -1;
+          for (var n = 0; n < MOON_CELLS; n++) {
+            if (!moonCells[n].gone && (worst < 0 || moonCells[n].dmg > moonCells[worst].dmg)) worst = n;
+          }
+          if (worst >= 0) {
+            var wc = moonCells[worst];
+            var wl = Math.hypot(wc.x, wc.y) + 1e-3;
+            breakMoonCell(worst, wc.x / wl, wc.y / wl);
+          }
+          moonCrumbleAt = moonIntact > 0 ? time + 0.09 : -1;
+        }
+        if (moonDarkAt >= 0 && time >= moonDarkAt) moonDark();
+      }
+
+      // How much the moon still shines, for its halo and the dust it lights:
+      // its lit share against the first crescent, times the cover left.
+      function moonShine() {
+        var lit = moonBase + (0.9975 - moonBase) * moonShown;
+        var cover = moonFull ? moonIntact * (1 - 0.6 * (1 - moonIntact)) : 1;
+        return Math.max(0.02, Math.min(1, lit / MOON_CRESCENT) * cover);
+      }
+
+      // ---- the shards of light ----
+      // A broken piece of the cover flies off as a few chips of light: rocky
+      // in shape, thin-film colours on their faces as they tumble. They
+      // glimmer for a moment, turn very faint, and fade on the wind.
+      // (The pool, MAX_SHARDS and shardData, is declared at the top: the GL
+      // setup sizes its buffer before this part of the script runs.)
+      var SHARD_GLIMMER = 0.6;       // s of full brightness after breaking away
+      var SHARD_FADE = 3.0;          // s over which the faint shard fades out
+      var SHARD_FAINT = 0.15;        // its brightness after the glimmer
+      var shards = [];
+
+      function spawnShards(c, dirX, dirY) {
+        var n = reduceMotion ? 2 + ((Math.random() * 2) | 0) : 4 + ((Math.random() * 4) | 0);
+        var cl = Math.hypot(c.x, c.y);
+        var ox = cl > 0.08 ? c.x / cl : Math.cos(Math.random() * 6.283);
+        var oy = cl > 0.08 ? c.y / cl : Math.sin(Math.random() * 6.283);
+        var dl = Math.hypot(dirX, dirY) || 1;
+        for (var i = 0; i < n; i++) {
+          if (shards.length >= MAX_SHARDS) shards.shift();
+          var ja = Math.random() * Math.PI * 2;
+          var jr = Math.random() * 0.16;
+          var sp = (0.08 + Math.random() * 0.20) * (reduceMotion ? 0.5 : 1);
+          var turn = (Math.random() - 0.5) * 1.1;
+          var vx = (ox - oy * turn) * sp + dirX / dl * sp * 0.4 + moonVel.x;
+          var vy = (oy + ox * turn) * sp + dirY / dl * sp * 0.4 + moonVel.y;
+          shards.push({
+            x: pointer.x + (c.x + Math.cos(ja) * jr) * MOON_R,
+            y: pointer.y + (c.y + Math.sin(ja) * jr) * MOON_R,
+            vx: vx,
+            vy: vy,
+            r: MOON_R * (0.07 + Math.random() * 0.09),
+            rot: Math.random() * Math.PI * 2,
+            spin: (Math.random() < 0.5 ? -1 : 1) * (1.5 + Math.random() * 4.5),
+            tumble: Math.random() * 6.283,
+            seed: Math.random(),
+            age: -Math.random() * 0.06
+          });
+        }
+      }
+
+      function updateShards(dt) {
+        for (var i = shards.length - 1; i >= 0; i--) {
+          var s = shards[i];
+          s.age += dt;
+          if (s.age > SHARD_GLIMMER + 0.35 + SHARD_FADE) { shards.splice(i, 1); continue; }
+          var drag = Math.exp(-dt * 1.4);
+          s.vx = s.vx * drag + MOTE_WIND * 0.9 * skyAmount * (1 - drag);
+          s.vy *= drag;
+          s.x += s.vx * dt;
+          s.y += s.vy * dt;
+          s.rot += s.spin * dt;
+          s.tumble += s.spin * 0.8 * dt;
+          s.spin *= Math.exp(-dt * 0.4);
+        }
+      }
+
+      function shardAlpha(s) {
+        var g = SHARD_GLIMMER;
+        if (s.age < 0) return 0;
+        if (s.age < g) return 1;
+        if (s.age < g + 0.35) return 1 + (SHARD_FAINT - 1) * smoothstep(0, 0.35, s.age - g);
+        return SHARD_FAINT * Math.max(0, 1 - (s.age - g - 0.35) / SHARD_FADE);
+      }
+
+      function uploadMoonCells() {
+        for (var i = 0; i < MOON_CELLS; i++) {
+          var c = moonCells[i];
+          moonCellData[i * 4] = c.x;
+          moonCellData[i * 4 + 1] = c.y;
+          moonCellData[i * 4 + 2] = moonFull ? Math.min(1, c.dmg) : 0;
+          moonCellData[i * 4 + 3] = moonFull ? c.broken : 0;
+        }
+        gl.uniform4fv(uniforms.moonCells, moonCellData);
+        gl.uniform2f(uniforms.moonCrack, moonBase, moonFull ? moonIntact : 1);
+        gl.uniform4fv(uniforms.chroma, chromaUniform());
+      }
+
+      // ---- the chroma flare ----
+      // A tap on the moon while its cover shows colour (cracked, iridescent,
+      // broken in places) sets off a soft lens flare in the same thin-film
+      // colours: a bloom, a spectral ring riding the tap's shockwave, faint
+      // rays and a few ghosts across the view (chromaFlare in the shader).
+      // The dust in its reach takes on the colours as the ring passes and
+      // fades back (the particle vertex shader). The more colourful the
+      // cover, the stronger it is; a whole white moon or the dark moon gives
+      // none.
+      // Quick taps: one sooner than CHROMA_GAP after the last flare feeds that
+      // flare a little instead of starting another; slower taps stack flares,
+      // up to CHROMA_MAX at once, each softer than the one before.
+      var CHROMA_LIFE = 2.8;          // s a flare lasts
+      var CHROMA_REACH = 0.9;         // scene units: how far its colour reaches into the dust
+      var CHROMA_GAIN = 1.0;          // overall strength
+      var CHROMA_GAP = 0.35;          // s: the least time between two flares
+      var CHROMA_MAX = 3;             // flares at once; keep in step with the shaders' uChroma[3]
+      var chromas = [];               // { x, y, born, power }, oldest first
+      var chromaData = new Float32Array(CHROMA_MAX * 4);
+
+      // How colourful the moon's cover is now, 0..1.
+      function moonChroma() {
+        if (!moonFull || moonDarkAt >= 0) return 0;
+        var crack = 0;
+        var gone = 0;
+        for (var i = 0; i < MOON_CELLS; i++) {
+          if (moonCells[i].gone) gone++;
+          else crack += Math.min(1, moonCells[i].dmg);
+        }
+        return clamp(crack / MOON_CELLS * 2.2 + gone / MOON_CELLS * 1.2, 0, 1);
+      }
+
+      function startChroma(x, y) {
+        var c = moonChroma();
+        if (c < 0.05 || skyAmount < 0.5) return;
+        var power = 0.35 + 0.65 * c;
+        pruneChroma();
+        var newest = chromas[chromas.length - 1];
+        if (newest && (time - newest.born < CHROMA_GAP || chromas.length >= CHROMA_MAX)) {
+          // Too soon, or enough at once: the tap feeds the newest flare.
+          newest.power = Math.min(power * 1.6, newest.power + power * 0.25);
+          return;
+        }
+        // Flares stack, each a little softer, so they add up gently.
+        chromas.push({ x: x, y: y, born: time, power: power / (1 + 0.4 * chromas.length) });
+        audio.aperture('light', scenePan(x), 0.45 * power / (1 + 0.5 * (chromas.length - 1)));
+      }
+
+      function pruneChroma() {
+        while (chromas.length && (time - chromas[0].born > CHROMA_LIFE)) chromas.shift();
+        if (scopeAmount > 0.5) chromas.length = 0;
+      }
+
+      // The live flares for the shaders (uChroma[CHROMA_MAX]): xy where, z
+      // age, w strength, the tail easing to nothing by the end of its life.
+      // Unused slots are zero.
+      function chromaUniform() {
+        pruneChroma();
+        chromaData.fill(0);
+        for (var i = 0; i < chromas.length && i < CHROMA_MAX; i++) {
+          var f = chromas[i];
+          var age = time - f.born;
+          var tail = 1 - smoothstep(CHROMA_LIFE * 0.7, CHROMA_LIFE, age);
+          chromaData[i * 4] = f.x;
+          chromaData[i * 4 + 1] = f.y;
+          chromaData[i * 4 + 2] = age;
+          chromaData[i * 4 + 3] = f.power * CHROMA_GAIN * tail * skyAmount;
+        }
+        return chromaData;
+      }
+
+      // ---- the lantern ----
+      // A rare sight on the ride: a fire lantern hung from a tall post. Its
+      // flame warms the pines and creatures around it. Tap it and the flame
+      // burns low; tap again and it goes out, and for a while the sky is
+      // darker (a little darker for a low flame). A tap on a dark lantern
+      // lights it again. A picture of it through the camera puts it out too.
       var LAMP_REACH = 0.85;         // how fast it passes, like a tree in that lane
       var LAMP_FIRST = [50, 120];    // scene seconds before the first one
       var LAMP_EVERY = [120, 240];   // and between later ones
       var LAMP_DARK = 30;            // scene seconds the sky stays darker
+      var LAMP_LOW = 0.32;           // a flame turned low, as a share of full
+      var LAMP_LOW_DARK = 0.45;      // how dark the sky goes for a low flame (out = 1)
+      var LAMP_TAP_R = 0.10;         // scene units round the lantern a finger finds it (a mouse: 0.7 of it)
       var lamp = null;
       var nextLampAt = time + LAMP_FIRST[0] + Math.random() * (LAMP_FIRST[1] - LAMP_FIRST[0]);
       var skyDark = 0;
+      var skyDarkLevel = 0;
       var skyDarkUntil = -1;
 
       function spawnLamp() {
         lamp = {
           side: Math.random() < 0.5 ? -1 : 1,
           wy: viewExt().y + 0.32 + travel * LAMP_REACH,
-          shotAt: -1,
+          state: 0,                  // 0 burning, 1 low, 2 out
+          fire: 1,                   // the flame now, eased toward its state
+          scored: false,
           seed: Math.random() * 50
         };
       }
@@ -6712,16 +7486,16 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         return { x: lamp.side * viewExt().x * 0.62, y: lamp.wy - travel * LAMP_REACH };
       }
 
-      // Its light now: a slight hum, then a stutter and dark once photographed.
+      // Its light now: a flame's uneven flicker, which gutters more as it
+      // burns lower.
       function lampLightNow() {
-        if (!lamp) return 0;
-        if (lamp.shotAt < 0) {
-          return reduceMotion ? 0.96 : 0.95 + 0.05 * Math.sin(time * 31 + lamp.seed) * Math.sin(time * 7.3);
-        }
-        var a = time - lamp.shotAt;
-        if (a >= 0.95) return 0;
-        var left = 1 - a / 0.95;
-        return reduceMotion ? left : left * (Math.sin(a * 47) > -0.2 ? 1 : 0.12);
+        if (!lamp || lamp.fire <= 0.002) return 0;
+        var f = lamp.fire;
+        if (reduceMotion) return f * 0.95;
+        var t = time, s = lamp.seed;
+        var w = (0.55 * Math.sin(t * 7.3 + s) + 0.30 * Math.sin(t * 12.9 + s * 1.7)
+              + 0.20 * Math.sin(t * 19.7 + s * 0.3) + 0.25 * Math.sin(t * 3.1 + s * 2.3)) / 1.3;
+        return Math.max(0, f * (0.92 + (0.07 + 0.18 * (1 - f)) * w));
       }
 
       function updateLamp(dt) {
@@ -6731,30 +7505,71 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           lamp = null;
           nextLampAt = time + LAMP_EVERY[0] + Math.random() * (LAMP_EVERY[1] - LAMP_EVERY[0]);
         }
-        var want = time < skyDarkUntil ? 1 : 0;
-        skyDark += (want - skyDark) * Math.min(1, dt * (want ? 0.9 : 0.35));
+        if (lamp) {
+          var target = lamp.state === 0 ? 1 : (lamp.state === 1 ? LAMP_LOW : 0);
+          var rate = target > lamp.fire ? 1.4 : (lamp.state === 2 ? 2.4 : 3.0);
+          lamp.fire += (target - lamp.fire) * Math.min(1, dt * rate);
+          if (lamp.state === 2 && lamp.fire < 0.004) lamp.fire = 0;
+        }
+        var want = time < skyDarkUntil ? skyDarkLevel : 0;
+        skyDark += (want - skyDark) * Math.min(1, dt * (want > skyDark ? 0.9 : 0.35));
         if (skyDark < 0.001 && !want) skyDark = 0;
       }
 
+      // Is the scene point (x, y) on the lantern? touch: a finger's reach.
+      function onLamp(x, y, touch) {
+        if (!lamp || !sky || rideAmount < 0.5) return false;
+        var h = lampHead();
+        return Math.hypot(x - h.x, y - h.y) < LAMP_TAP_R * (touch ? 1 : 0.7);
+      }
+
       function lampInShot() {
-        if (!lamp || lamp.shotAt >= 0 || rideAmount < 0.5) return false;
+        if (!lamp || lamp.state === 2 || rideAmount < 0.5) return false;
         var h = lampHead();
         var tol = Math.max(SNAP_TOL / Math.max(1, SCOPE_ZOOM), 0.045);
         return Math.hypot(h.x - scopeAim.x, h.y - scopeAim.y) < tol;
       }
 
-      function caughtLamp() {
-        var h = lampHead();
-        lamp.shotAt = time;
+      // Turn the flame to a state: 0 burning, 1 low, 2 out.
+      function setLamp(state) {
+        var pan = scenePan(lampHead().x);
+        lamp.state = state;
+        if (state === 0) {
+          skyDarkUntil = -1;
+          skyDarkLevel = 0;
+          showShot('<b>lantern</b> &middot; lit again', 'hit', 2600);
+          audio.aperture('light', pan, 0.6);
+          return;
+        }
+        skyDarkLevel = state === 2 ? 1 : LAMP_LOW_DARK;
         skyDarkUntil = time + LAMP_DARK;
-        addPoints(50);
-        showShot('<b>streetlamp</b> &middot; dark now &middot; the stars come closer', 'hit', 4200);
-        audio.aperture('dark', scenePan(h.x), 0.8);
+        if (state === 1) {
+          showShot('<b>lantern</b> &middot; burning low', 'hit', 2800);
+          audio.aperture('dark', pan, 0.5);
+          try { if (navigator.vibrate) navigator.vibrate(12); } catch (err) { /* optional */ }
+          return;
+        }
+        if (!lamp.scored) {
+          lamp.scored = true;
+          addPoints(50);
+        }
+        showShot('<b>lantern</b> &middot; out &middot; the stars come closer', 'hit', 4200);
+        audio.aperture('dark', pan, 0.8);
         try { if (navigator.vibrate) navigator.vibrate([10, 30, 10, 60, 24]); } catch (err) { /* optional */ }
+      }
+
+      // A tap on the lantern: burning, then low, then out, then lit again.
+      function tapLamp() {
+        if (lamp) setLamp((lamp.state + 1) % 3);
+      }
+
+      function caughtLamp() {
+        setLamp(2);
       }
 
       function uploadGame() {
         gl.uniform3f(uniforms.moonCycle, moonShown, moonFlare, moonSipGlow);
+        uploadMoonCells();
         if (lamp) {
           var h = lampHead();
           gl.uniform4f(uniforms.lamp, h.x, h.y, lampLightNow(), rideAmount);
@@ -6818,6 +7633,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         updateAttractors();
         updateAudio(dt);
         updateParticles(dt);
+        updateShards(dt);
         uploadParticles();
         uploadLights();
         uploadMask();
@@ -6865,6 +7681,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         if (shotPending) stepShot();
         gl.drawArrays(gl.TRIANGLES, 0, 3);
         drawParticles();
+        drawShards();
 
         if (!document.body.classList.contains('ready')) document.body.classList.add('ready');
       }
@@ -6954,8 +7771,10 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           lastLight: { x: pos.x, y: pos.y },
           lastLightAt: time
         };
+        // A tap on the lantern turns its flame down (settled on release).
+        if (!tapToggle && onLamp(pos.x, pos.y, isTouch)) state.lamp = true;
         // A finger that lands on the moon takes hold of it instead of painting.
-        if (!moonGrab && !tapToggle && onMoon(pos.x, pos.y, isTouch)) {
+        if (!state.lamp && !moonGrab && !tapToggle && onMoon(pos.x, pos.y, isTouch)) {
           state.moon = true;
           state.moonOffX = pointer.x - pos.x;
           state.moonOffY = pointer.y - pos.y;
@@ -6977,8 +7796,8 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           }
         }
         try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
-        if (!tapToggle) audio.contact(kind, scenePan(pos.x), 0.75);
-        if (!isTouch && e.button !== 2 && !state.moon) addMark(pos.x, pos.y, 0.125, 18, 0.90, 0.20);
+        if (!tapToggle && !state.lamp) audio.contact(kind, scenePan(pos.x), 0.75);
+        if (!isTouch && e.button !== 2 && !state.moon && !state.lamp) addMark(pos.x, pos.y, 0.125, 18, 0.90, 0.20);
         syncActiveState();
       });
 
@@ -6993,10 +7812,11 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           // is taken hold of. Over it, the cursor offers a grab.
           if (moonMode) {
             var h = toScene(e.clientX, e.clientY);
-            canvas.style.cursor = onMoon(h.x, h.y, false) ? 'grab' : '';
+            canvas.style.cursor = onLamp(h.x, h.y, false) ? 'pointer' : (onMoon(h.x, h.y, false) ? 'grab' : '');
             return;
           }
           var hover = toScene(e.clientX, e.clientY);
+          canvas.style.cursor = onLamp(hover.x, hover.y, false) ? 'pointer' : '';
           user.x = hover.x;
           user.y = hover.y;
           hasMoved = true;
@@ -7077,7 +7897,9 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         }
 
         if (!state.moved) {
-          if (state.tapToggle) {
+          if (state.lamp && !state.tapToggle) {
+            if (lamp) tapLamp();
+          } else if (state.tapToggle) {
             if (e.type === 'pointerup' && active.size === 0) toggleBrushMode();
           } else if (state.touch && state.lone && active.size === 0) {
             // Hold the tap's bloom so a second tap can flip the brush instead.
@@ -7225,7 +8047,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           if (sky) launchFlyers(e.shiftKey ? 'owl' : 'bat');
           e.preventDefault();
         } else if (e.key === 'j' || e.key === 'J') {
-          // Bring a streetlamp along the ride now: mostly for testing.
+          // Bring a lantern along the ride now: mostly for testing.
           if (ride && sky) spawnLamp();
           e.preventDefault();
         }
@@ -7597,7 +8419,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           small: 'The top of the random range above. Keep it at or above FLY_EVERY[0].',
           large: 'Together with [0] it sets how rare the flyers feel.' },
 
-        // --- the moon's cycle & the streetlamp ---
+        // --- the moon's cycle & the lantern ---
         { n: 'MOON_SIP', g: 'events', min: 0.0005, max: 0.05, step: 0.0005,
           what: 'How much of the moon\u2019s cycle one mote of blown dust adds as it sinks in.',
           small: 'moonSip adds this to moonCharge, scaled up when the dust is thinner than 1200 motes on a 4:3 view. There, 1 / this is how many motes take the crescent to full.',
@@ -7614,25 +8436,69 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           what: 'Seconds a mote\u2019s spark lasts on the rim as it sinks in.',
           small: 'The mote rides the rim with the moon, flares and fades, then comes back from upwind (respawnMote).',
           large: 'Longer leaves a brighter trail of sparks round the rim during a strong stroke.' },
-        { n: 'MOON_FULL_HOLD', g: 'events', min: 2, max: 120, step: 1,
-          what: 'Scene seconds the moon stays full.',
-          small: 'fullMoon sets moonFullUntil; no dust sinks in until then.',
-          large: 'Longer gives the full moon more of a moment.' },
-        { n: 'MOON_WANE', g: 'events', min: 10, max: 600, step: 5,
-          what: 'Scene seconds from full back to the crescent.',
-          small: 'updateMoonCycle takes dt / this off moonCharge while it wanes. Blown dust can wax it again meanwhile.',
-          large: 'Short: the moon is a repeatable game. Long: a full moon lingers.' },
+        { n: 'MOON_FULL_GRACE', g: 'events', min: 0, max: 30, step: 0.5,
+          what: 'Scene seconds after the moon is full before dust can crack its light.',
+          small: 'fullMoon sets moonGraceUntil; moonBreakable says no until then, so the full moon’s own burst of dust does not crack it.',
+          large: 'Longer gives the full moon more of a moment before the breaking starts.' },
+        { n: 'MOON_DARK_REST', g: 'events', min: 0, max: 30, step: 0.5,
+          what: 'Scene seconds the dark moon rests after its light has broken, before dust can light it again.',
+          small: 'moonDark sets moonRestUntil; moonDrinks says no until then, so blown dust passes behind.',
+          large: 'Longer lets the dark moon breathe before the next round.' },
+        { n: 'CHROMA_LIFE', g: 'events', min: 0.5, max: 8, step: 0.1,
+          what: 'Seconds the chroma flare from a tap on the colourful moon lasts.',
+          small: 'chromaUniform eases each flare out over the last 30% and pruneChroma drops it after this; the shaders fade it on their own clocks too.',
+          large: 'Longer lets the coloured dust linger after the ring has passed.' },
+        { n: 'CHROMA_GAP', g: 'events', min: 0, max: 2, step: 0.05,
+          what: 'Least time, in seconds, between two chroma flares. A quicker tap feeds the newest flare instead.',
+          small: 'startChroma: within this of the newest flare (or with CHROMA_MAX already showing) the tap adds a quarter of its strength to it, up to 1.6 times; otherwise a new flare stacks, softer by 1 / (1 + 0.4 × flares showing).',
+          large: 'Short: a rapid drum of taps piles up rings. Long: taps run together into one flare that swells.' },
+        { n: 'CHROMA_REACH', g: 'events', min: 0.2, max: 2.5, step: 0.05,
+          what: 'How far, in scene units, the chroma flare colours the dust around the moon.',
+          small: 'The particle vertex shader fades the tint out between 0.45 and 1 of this from the tap.',
+          large: 'Wider: the colour reaches across much of the sky. Narrower: only the dust close round the moon.' },
+        { n: 'CHROMA_GAIN', g: 'events', min: 0, max: 3, step: 0.05,
+          what: 'Overall strength of the chroma flare: the bloom, ring, rays and ghosts, and the dust tint.',
+          small: 'chromaUniform multiplies each flare’s strength (uChroma[k].w) by this; startChroma already scales it by how colourful the cover is (moonChroma).',
+          large: '0 turns the flare off.' },
+        { n: 'CRACK_MIN', g: 'events', min: 0, max: 0.5, step: 0.005,
+          what: 'Slowest strike, in scene units per second against the moon, that cracks the full moon’s cover.',
+          small: 'In updateParticles a mote that comes in across the rim slower than this passes behind, as before.',
+          large: 'Raise it above the wind’s drift (about 0.05–0.2) and only your strokes break the moon; at 0 the drift slowly erodes it.' },
+        { n: 'CRACK_GAIN', g: 'events', min: 0.01, max: 2, step: 0.01,
+          what: 'Damage a strike at 1 unit per second does to the piece of cover it hits (a piece breaks at 1).',
+          small: 'moonHit adds this × speed × moteWorth() to the nearest piece, and CRACK_SPREAD of it to the pieces round it.',
+          large: 'The main control on how many strokes it takes to break the moon.' },
+        { n: 'CRACK_SPREAD', g: 'events', min: 0, max: 1, step: 0.05,
+          what: 'Share of a strike’s damage the pieces around the one it hits take.',
+          small: 'moonHit gives each neighbour (moonCells[i].nb) this share.',
+          large: 'High: cracks race across the face and big patches break at once. Low: the moon chips away one piece at a time.' },
+        { n: 'CRACK_CREEP', g: 'events', min: 0, max: 0.5, step: 0.01,
+          what: 'How fast bad cracks creep on into neighbouring pieces, per second.',
+          small: 'updateMoonCells: a piece past half damage raises its neighbours toward 0.6 of its own damage. Creep alone never breaks a piece.',
+          large: 'The cracks you leave keep spreading slowly while you watch.' },
+        { n: 'SHATTER_AT', g: 'events', min: 0, max: 0.9, step: 0.05,
+          what: 'Share of the cover left when the rest crumbles on its own and the dark moon shows.',
+          small: 'breakMoonCell starts the crumble (moonCrumbleAt) below this; when the last piece goes, moonDark resets the cycle from dark.',
+          large: 'Spares you from hunting the last few pieces.' },
+        { n: 'SHARD_GLIMMER', g: 'events', min: 0.1, max: 3, step: 0.05,
+          what: 'Seconds a shard of light glimmers at full brightness after breaking away.',
+          small: 'shardAlpha holds 1 this long, then eases down to SHARD_FAINT; the sparkle (aB.z) fades with it.',
+          large: 'Longer: a bright burst of chips. Shorter: a quick flash.' },
+        { n: 'SHARD_FADE', g: 'events', min: 0.2, max: 12, step: 0.1,
+          what: 'Seconds over which a faint shard fades away on the wind.',
+          small: 'After the glimmer, shardAlpha falls from SHARD_FAINT to 0 over this; updateShards then drops it.',
+          large: 'Longer leaves a ghostly trail of chips drifting off the moon.' },
         { n: 'LAMP_EVERY[0]', find: ['LAMP_EVERY'], g: 'events', min: 5, max: 600, step: 5,
-          what: 'Shortest gap between streetlamps, in scene seconds.',
-          small: 'updateLamp schedules nextLampAt when a lamp leaves the view.',
+          what: 'Shortest gap between lanterns, in scene seconds.',
+          small: 'updateLamp schedules nextLampAt when a lantern leaves the view.',
           large: 'Takes effect at the next schedule (press J to bring one now).' },
         { n: 'LAMP_EVERY[1]', find: ['LAMP_EVERY'], g: 'events', min: 5, max: 900, step: 5,
-          what: 'Longest gap between streetlamps, in scene seconds.',
+          what: 'Longest gap between lanterns, in scene seconds.',
           small: 'The top of the random range above. Keep it at or above LAMP_EVERY[0].',
-          large: 'Together with [0] it sets how rare a lamp feels.' },
+          large: 'Together with [0] it sets how rare a lantern feels.' },
         { n: 'LAMP_DARK', g: 'events', min: 3, max: 180, step: 1,
-          what: 'Scene seconds the sky stays darker after a lamp is put out.',
-          small: 'caughtLamp sets skyDarkUntil; updateLamp eases skyDark, sent as uSkyDark.',
+          what: 'Scene seconds the sky stays darker after a lantern is turned low or put out.',
+          small: 'setLamp sets skyDarkUntil and skyDarkLevel; updateLamp eases skyDark, sent as uSkyDark.',
           large: 'The length of the reward: a lower town glow and more low stars.' },
 
         // --- the camera ---
