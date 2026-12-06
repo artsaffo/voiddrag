@@ -3414,7 +3414,11 @@ VoidAudio.prototype.setEnabled = async function (on) {
     var now = this.ctx.currentTime;
     this.master.gain.cancelScheduledValues(now);
     this.master.gain.setValueAtTime(Math.max(0.0001, this.master.gain.value), now);
-    this.master.gain.exponentialRampToValueAtTime(0.20, now + 2.2);
+    // Measured offline: at 2.0 the idle drone sits near -26 dBFS RMS and a
+    // dense burst of cues (visitor, snarl, apertures, dust) peaks near -9 dBFS,
+    // so the compressor (threshold -22) only touches the loudest moments.
+    // At the old 0.20 everything ran about 20 dB lower, faint on phone speakers.
+    this.master.gain.exponentialRampToValueAtTime(2.0, now + 2.2);
     if (this.baseFilter) this.baseFilter.frequency.setTargetAtTime(this.moodCutoff, now, 1.2);
     return true;
   }
