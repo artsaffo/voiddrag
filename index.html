@@ -4,6 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#07070a">
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="description" content="VoidDrag — a soft void where light remembers your touch.">
   <title>VoidDrag — a quiet place for light</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><defs><radialGradient id='g' cx='35%25' cy='28%25'><stop offset='0' stop-color='%23ece4d6'/><stop offset='.55' stop-color='%238e8981'/><stop offset='1' stop-color='%23151517'/></radialGradient></defs><circle cx='32' cy='32' r='27' fill='url(%23g)'/></svg>">
@@ -167,6 +171,8 @@
       box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.18);
       transition: background 0.5s var(--ease), box-shadow 0.5s var(--ease);
     }
+
+    .full[hidden] { display: none; }
 
     .sound[aria-pressed="true"] .sound-dot {
       background: var(--ink);
@@ -842,6 +848,9 @@
     </button>
     <button class="sound" id="sound" type="button" aria-pressed="false" aria-label="sound: off" title="sound off (S)">
       <span class="sound-dot"></span><span>sound</span>
+    </button>
+    <button class="sound full" id="full" type="button" aria-pressed="false" aria-label="full screen: off" title="full screen" hidden>
+      <span class="sound-dot"></span><span>full</span>
     </button>
     <button class="mood" id="mood" type="button" aria-label="change the mood" title="change the mood">
       <span class="mood-dot" id="moodDot"></span>
@@ -7959,6 +7968,44 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         setSound(!audio.wanted);
         lastActivity = performance.now();
       });
+
+      // Full screen, for phone browsers: hides the address bar and the
+      // system bars. Offered only on touch screens where the browser allows
+      // it, and not where the page already fills the screen: the Android
+      // app's WebView (immersive already) or a home-screen install.
+      (function () {
+        var fullButton = document.getElementById('full');
+        var root = document.documentElement;
+        var request = root.requestFullscreen || root.webkitRequestFullscreen;
+        var enabled = document.fullscreenEnabled || document.webkitFullscreenEnabled;
+        var inApp = /; wv\)/.test(navigator.userAgent);
+        var mq = function (q) { return !!(window.matchMedia && window.matchMedia(q).matches); };
+        var installed = mq('(display-mode: fullscreen)') || mq('(display-mode: standalone)') || navigator.standalone === true;
+        if (!request || !enabled || inApp || installed || !mq('(pointer: coarse)')) return;
+        function current() { return document.fullscreenElement || document.webkitFullscreenElement || null; }
+        function reflect() {
+          var on = !!current();
+          fullButton.setAttribute('aria-pressed', on ? 'true' : 'false');
+          fullButton.setAttribute('aria-label', on ? 'full screen: on' : 'full screen: off');
+          fullButton.title = on ? 'leave full screen' : 'full screen';
+        }
+        fullButton.hidden = false;
+        fullButton.addEventListener('click', function () {
+          lastActivity = performance.now();
+          try {
+            if (current()) {
+              var exit = document.exitFullscreen || document.webkitExitFullscreen;
+              var left = exit && exit.call(document);
+              if (left && left.catch) left.catch(function () { /* already out */ });
+            } else {
+              var entered = request.call(root, { navigationUI: 'hide' });
+              if (entered && entered.catch) entered.catch(function () { reflect(); });
+            }
+          } catch (err) { reflect(); }
+        });
+        document.addEventListener('fullscreenchange', reflect);
+        document.addEventListener('webkitfullscreenchange', reflect);
+      })();
 
       tuneButton.addEventListener('click', function () {
         setTuneOpen(!document.body.classList.contains('tuning'));
