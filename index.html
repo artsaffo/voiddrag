@@ -3933,72 +3933,76 @@ VoidAudio.prototype.crystal = function (pan) {
   this._chime(now + 0.01, f, 0.013, pan, 1.6);
 };
 
-// Dust meeting the moon: a water drum. A low, round body that settles onto
-// its pitch, an overtone, and the small rising bloop of the water.
-// strength 0..1; soft is the quieter, higher drop of dust sinking in.
+// Dust meeting the moon: a water drum. A low, round body that drops onto
+// its note and sinks a little below it as it rings, with a slow sloshing
+// wobble, an overtone, darkening as it fades, into a soft echo and more
+// reverb. No bubble. strength 0..1; soft is the quieter, higher drop of
+// dust sinking in as the moon waxes.
+var DRUM_PARTS = [[1, 1, 1], [2.3, 0.35, 0.3]];   // [ratio, amp, share of the length]
+var DRUM_AMP = 0.0132;
 VoidAudio.prototype.waterdrum = function (pan, strength, soft) {
   if (!this.enabled || !this.ctx || !this.master) return;
   var now = this.ctx.currentTime;
-  if (now - (this.lastDrum || 0) < (soft ? 0.11 : 0.07)) return;
+  if (now - (this.lastDrum || 0) < (soft ? 0.11 : 0.09)) return;
   this.lastDrum = now;
   var ctx = this.ctx;
   var t = now + 0.01 + Math.random() * 0.02;
   var s = Math.max(0, Math.min(1, strength));
   var f0 = pickNote(soft ? BELL_LOW.slice(2) : BELL_LOW, this.lastDrumF);
   this.lastDrumF = f0;
-  var amp = (soft ? 0.030 : 0.090) * (0.4 + 0.6 * s);
-  var len = soft ? 0.35 : 0.5 + 0.25 * s;
+  var amp = DRUM_AMP * (soft ? 0.4 : 1) * (0.5 + 0.5 * s);
+  var len = soft ? 0.8 : 1.3 + 0.4 * s;
 
   var lp = ctx.createBiquadFilter();
   lp.type = 'lowpass';
-  lp.frequency.value = 2600;
-  lp.Q.value = 0.4;
+  lp.Q.value = 0.5;
+  lp.frequency.setValueAtTime(2600, t);
+  lp.frequency.exponentialRampToValueAtTime(1400, t + len * 0.6);
   var p = this._pan(pan);
   lp.connect(p);
   p.connect(this.bellBus);
+  var e = ctx.createGain();
+  e.gain.value = soft ? 0.3 : 0.55;
+  lp.connect(e);
+  e.connect(this.echoIn);
+  var v = ctx.createGain();
+  v.gain.value = 1.2;
+  lp.connect(v);
+  v.connect(this.convolver);
 
-  var body = ctx.createOscillator();
-  body.type = 'sine';
-  body.frequency.setValueAtTime(f0 * 1.10, t);
-  body.frequency.exponentialRampToValueAtTime(f0, t + 0.06);
-  body.frequency.exponentialRampToValueAtTime(f0 * 0.985, t + len);
-  var bg = ctx.createGain();
-  bg.gain.setValueAtTime(0.0001, t);
-  bg.gain.exponentialRampToValueAtTime(amp, t + 0.006);
-  bg.gain.exponentialRampToValueAtTime(0.0001, t + len);
-  body.connect(bg);
-  bg.connect(lp);
-  body.start(t);
-  body.stop(t + len + 0.05);
+  var lfo = ctx.createOscillator();
+  lfo.frequency.value = 2.6 * (0.85 + Math.random() * 0.3);
+  var wob = ctx.createGain();
+  wob.gain.setValueAtTime(0, t);
+  wob.gain.linearRampToValueAtTime(8, t + 0.25);       // cents
+  wob.gain.linearRampToValueAtTime(2.4, t + len);
+  lfo.connect(wob);
+  lfo.start(t);
+  lfo.stop(t + len + 0.1);
 
-  var over = ctx.createOscillator();
-  over.type = 'sine';
-  over.frequency.setValueAtTime(f0 * 2.35, t);
-  over.frequency.exponentialRampToValueAtTime(f0 * 2.2, t + 0.12);
-  var og = ctx.createGain();
-  og.gain.setValueAtTime(0.0001, t);
-  og.gain.exponentialRampToValueAtTime(amp * 0.35, t + 0.005);
-  og.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
-  over.connect(og);
-  og.connect(lp);
-  over.start(t);
-  over.stop(t + 0.25);
-
-  var fb = f0 * (4 + Math.random() * 2.5);
-  var bub = ctx.createOscillator();
-  bub.type = 'sine';
-  bub.frequency.setValueAtTime(fb, t + 0.012);
-  bub.frequency.exponentialRampToValueAtTime(fb * 1.7, t + 0.09);
-  var ubg = ctx.createGain();
-  ubg.gain.setValueAtTime(0.0001, t + 0.012);
-  ubg.gain.exponentialRampToValueAtTime(amp * 0.4, t + 0.02);
-  ubg.gain.exponentialRampToValueAtTime(0.0001, t + 0.1);
-  bub.connect(ubg);
-  ubg.connect(lp);
-  bub.start(t + 0.012);
-  bub.stop(t + 0.12);
+  for (var k = 0; k < DRUM_PARTS.length; k++) {
+    var part = DRUM_PARTS[k];
+    var att = 0.006 * (k ? 1.4 : 1);
+    var dur = len * part[2];
+    var g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(0.0002, amp * part[1]), t + att);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + att + dur);
+    g.connect(lp);
+    for (var j = 0; j < 2; j++) {
+      var o = ctx.createOscillator();
+      o.type = 'sine';
+      o.frequency.value = f0 * part[0] + (j ? 0.35 + k * 0.3 : 0);
+      o.detune.setValueAtTime(165, t);                   // drops onto its note
+      o.detune.linearRampToValueAtTime(0, t + 0.07);
+      o.detune.linearRampToValueAtTime(-30, t + len * 0.7);  // and sinks a little
+      wob.connect(o.detune);
+      o.connect(g);
+      o.start(t);
+      o.stop(t + att + dur + 0.06);
+    }
+  }
 };
-
 VoidAudio.prototype.suspend = function () {
   if (this.ctx && this.ctx.state === 'running') this.ctx.suspend().catch(() => {});
 };
@@ -4098,6 +4102,25 @@ VoidAudio.prototype._build = function () {
   bellBus.connect(bellSend);
   bellSend.connect(space);
   this.bellBus = bellBus;
+  this.convolver = convolver;
+  // A soft echo for the water drum: each repeat a little darker.
+  var echoIn = ctx.createGain();
+  var echoDelay = ctx.createDelay(1);
+  echoDelay.delayTime.value = 0.34;
+  var echoLp = ctx.createBiquadFilter();
+  echoLp.type = 'lowpass';
+  echoLp.frequency.value = 1400;
+  var echoFb = ctx.createGain();
+  echoFb.gain.value = 0.33;
+  var echoOut = ctx.createGain();
+  echoOut.gain.value = 0.5;
+  echoIn.connect(echoDelay);
+  echoDelay.connect(echoLp);
+  echoLp.connect(echoFb);
+  echoFb.connect(echoDelay);
+  echoLp.connect(echoOut);
+  echoOut.connect(bellBus);
+  this.echoIn = echoIn;
 
   var brushBus = ctx.createGain();
   brushBus.gain.value = 0.55;
