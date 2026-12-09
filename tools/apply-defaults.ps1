@@ -16,7 +16,8 @@
 
     Either way it finds each declaration in VoidDrag.html by name (not by line
     number, which moves as the file changes), shows what will change and asks
-    before writing. It backs the old file up to archive\ first. Then it offers
+    before writing. It backs the old file up to archive\ first, and checks
+    the page still starts (tools\smoke-check.ps1). Then it offers
     to publish the web build (site\ -> GitHub Pages) and to install on the
     phone (android\deploy.ps1), and keeps SHA256SUMS.txt and the README hash
     table in step.
@@ -266,6 +267,15 @@ $names = ($changes | ForEach-Object { "$($_.Name) $($_.Now)" }) -join ', '
 if (-not $isProject) {
     Say 'That was not the project''s VoidDrag.html, so nothing is published or installed.'
     exit 0
+}
+
+# --- Does it still start? (the same check send-build.ps1 runs) ------------------
+$smoke = Join-Path $PSScriptRoot 'smoke-check.ps1'
+if (Test-Path $smoke) {
+    & $smoke -Html $Target
+    if ($LASTEXITCODE -eq 1) {
+        Stop-With "Not publishing or installing: the page no longer starts with these values. The previous file is at $backup"
+    }
 }
 
 # --- Publish the web build ----------------------------------------------------

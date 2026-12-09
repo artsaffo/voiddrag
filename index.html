@@ -887,7 +887,7 @@
     <div class="ink-row" title="Three color stops for the veil, illumination and particles."><span>ink</span><input id="ink0" type="color" value="#4a4848" aria-label="ink low" title="low ink"><input id="ink1" type="color" value="#9b958b" aria-label="ink mid" title="mid ink"><input id="ink2" type="color" value="#e6dccd" aria-label="ink high" title="high ink"><span class="ink-preview" id="inkPreview"></span></div>
     <label class="control" title="Bias the ink ramp toward the low or high stops."><span>curve</span><input id="curve" type="range" min="-1" max="1" step="0.05" value="0.00"><output id="curveOut">0.00</output></label>
     <div class="panel-actions"><button id="pines" type="button" aria-pressed="true" title="pine style: fine needles or the classic silhouette (P)">pines &middot; fine</button><button id="cursor" type="button" aria-pressed="true" title="cursor: the slow moon in the sky, or the classic pearl (B)">cursor &middot; moon</button><button id="labOpen" type="button" title="the lab: every parameter, live, and where it lives in the code (L)">lab</button></div>
-    <div class="panel-actions"><button id="still"type="button" title="clear the field">still</button><button id="write" type="button" title="smaller brush, longer trail">write</button><button id="reset" type="button">reset</button><button id="logTune" type="button" title="the stars you have photographed (G)">log</button></div>
+    <div class="panel-actions"><button id="still" type="button" title="clear the field">still</button><button id="write" type="button" title="smaller brush, longer trail">write</button><button id="reset" type="button">reset</button><button id="logTune" type="button" title="the stars you have photographed (G)">log</button></div>
     <p class="panel-hint">left &middot; part &nbsp; right &middot; light</p>
     <p class="panel-note">T tune &middot; C still &middot; M mood &middot; S sound &middot; R ride &middot; P pines &middot; K sky &middot; B cursor &middot; Z camera &middot; G log &middot; L lab</p>
   </section>
@@ -921,7 +921,9 @@
   </div>
 
   <script>
-    (function () {
+    // async only so the start can wait for the GPU to build the shaders
+    // without freezing the page (see whenBuilt); everything else is plain.
+    (async function () {
       'use strict';
 
       var MAX_MARKS = 512;
@@ -1137,6 +1139,25 @@
         return;
       }
 
+      // A lost GPU context (Android under memory pressure, a driver reset)
+      // takes every program, buffer and texture with it. Stop drawing, and
+      // when the browser gives the context back, reload: settings, modes and
+      // the logbook are all in localStorage, and that is far simpler than
+      // rebuilding every GL object by hand. Listened for from here on, so a
+      // loss while the shaders build (a build that fails on a lost context
+      // shows the fallback) also ends in a reload once it is back.
+      var contextLost = false;
+      canvas.addEventListener('webglcontextlost', function (e) {
+        e.preventDefault();
+        contextLost = true;
+        running = false;
+        cancelAnimationFrame(raf);
+        audio.suspend();
+      });
+      canvas.addEventListener('webglcontextrestored', function () {
+        location.reload();
+      });
+
       var vertexSource = `#version 300 es
 void main() {
   vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
@@ -1144,6 +1165,11 @@ void main() {
 }`;
 
       var fragmentSource = `#version 300 es
+// VD_FULL 0 leaves out the pines and the void (the light build, see
+// sceneSource); built as written, this is the full shader.
+#ifndef VD_FULL
+#define VD_FULL 1
+#endif
 precision highp float;
 out vec4 fragColor;
 
@@ -1153,7 +1179,6 @@ uniform vec2 uPointer;
 uniform vec2 uPointerVel;
 uniform float uPress;
 uniform vec3 uPal[5];
-uniform vec4 uMarks[512];
 uniform vec4 uShocks[8];
 uniform float uVeil;
 uniform sampler2D uMask;
@@ -2867,7 +2892,9 @@ void main() {
   float light = 1.0 - exp(-lightSum * 1.15);
 
   vec3 col = vec3(0.0);
+#if VD_FULL
   if (uSky < 0.999) col = voidScene(q, maskRaw, lightSum);
+#endif
   if (uSky > 0.001) {
     vec4 flow = vec4(0.0, 0.0, 0.0, 1.0);
     // How stirred the air is here: live wind speed, plus a little that lingers
@@ -2892,6 +2919,7 @@ void main() {
     col = mix(col, skyScene(q, maskRaw, flow, excite, light, uTime), uSky);
   }
 
+#if VD_FULL
   // Off the sky, the moon still hangs behind the void, softened by it.
   if (uMoonOn > 0.001 && uSky < 0.999) {
     vec4 vm = moonDisc(q);
@@ -2899,6 +2927,7 @@ void main() {
     vec3 vcol = mix(col, vm.rgb * 0.55, vm.a * uMoonOn * 0.8) + MOON_LIGHT * (vg.x * 0.016 + vg.y * 0.004);
     col = mix(vcol, col, uSky);
   }
+#endif
 
   // A rare flyer passes under the cloud: a dark shape against cloud and
   // moon, nearly lost against clear sky, and behind the pines.
@@ -2908,12 +2937,19 @@ void main() {
 
   // The pines pass in front of everything in the sky, painted dark included.
   // Light reaches them: an illuminated stroke turns the needles green.
+  // The probe and the picture each call canopy() inside their own branch.
+  // Two call sites mean two copies of the pines for the GPU's compiler, but
+  // one call ahead of both branches (tried 2026-12-08) made the pines draw
+  // two to five times slower on the phone's GPU (Adreno), however its
+  // condition was written.
+
   // The probe answers two questions: how clear the sky is (r), and, with a
   // reach (uProbe.z - 1), which creature in the pines is within it (g: its
   // tree's cell mod 256; b: 1 + 2 * lane code + 16 * kind + 64 * red).
   if (probe) {
     float reach = uProbe.z - 1.0;
     vec2 cb = vec2(0.0);
+#if VD_FULL
     if (reach > 0.0 && uRide > 0.5) {
       canopy(q, light);
       if (gCritter.x < reach) {
@@ -2922,47 +2958,53 @@ void main() {
         cb = vec2(gCritter.y, 1.0 + 2.0 * gCritter.z + 16.0 * (kr - 4.0 * red) + 64.0 * red) / 255.0;
       }
     }
+#endif
     fragColor = vec4(gClear, cb, 1.0);
     return;
   }
 
   // The pines stay in the picture through the camera: their creatures are
   // there to be found.
+#if VD_FULL
   float rideHere = uRide;
   if (rideHere > 0.001) {
     vec4 can = canopy(q, light);
     col = mix(col, can.rgb, can.a * rideHere);
     col += gEyes * rideHere;
   }
+#endif
 
   // The orb: a small pearl with a little chromatic mischief. (The pearl
-  // cursor; under the moon cursor it fades out below.)
-  vec3 preOrb = col;
-  float orbCore = exp(-dot(pd, pd) * 1500.0);
-  float orbInner = exp(-dot(pd, pd) * 220.0);
-  float orbHalo = exp(-dot(pd, pd) * 8.0);
-  vec3 orbTint = mix(uPal[4], vec3(1.0, 0.96, 0.89), 0.30);
-  float pulse = 0.90 + 0.12 * sin(uTime * 0.7) + 0.22 * uPress;
-  col += orbTint * (orbCore * 0.85 + orbInner * 0.014 + orbHalo * 0.0011) * pulse;
-  float headGlow = exp(-dot(pd, pd) * 34.0) * uPress;
-  col += orbTint * headGlow * 0.012;
+  // cursor; under the moon cursor it fades out below, and once the moon is
+  // all the way in it is not worked out at all.)
+  if (uMoonOn < 1.0) {
+    vec3 preOrb = col;
+    float orbCore = exp(-dot(pd, pd) * 1500.0);
+    float orbInner = exp(-dot(pd, pd) * 220.0);
+    float orbHalo = exp(-dot(pd, pd) * 8.0);
+    vec3 orbTint = mix(uPal[4], vec3(1.0, 0.96, 0.89), 0.30);
+    float pulse = 0.90 + 0.12 * sin(uTime * 0.7) + 0.22 * uPress;
+    col += orbTint * (orbCore * 0.85 + orbInner * 0.014 + orbHalo * 0.0011) * pulse;
+    float headGlow = exp(-dot(pd, pd) * 34.0) * uPress;
+    col += orbTint * headGlow * 0.012;
 
-  vec2 highlight = pd - vec2(-0.007, 0.009);
-  col += uPal[4] * exp(-dot(highlight, highlight) * 2400.0) * 0.22;
+    vec2 highlight = pd - vec2(-0.007, 0.009);
+    col += uPal[4] * exp(-dot(highlight, highlight) * 2400.0) * 0.22;
 
-  vec2 chromaA = pd - vec2(0.006, 0.003);
-  vec2 chromaB = pd + vec2(0.005, 0.004);
-  col.r += exp(-dot(chromaA, chromaA) * 600.0) * 0.012;
-  col.b += exp(-dot(chromaB, chromaB) * 600.0) * 0.011;
+    vec2 chromaA = pd - vec2(0.006, 0.003);
+    vec2 chromaB = pd + vec2(0.005, 0.004);
+    col.r += exp(-dot(chromaA, chromaA) * 600.0) * 0.012;
+    col.b += exp(-dot(chromaB, chromaB) * 600.0) * 0.011;
 
-  vec2 v = uPointerVel;
-  float vl = length(v);
-  if (vl > 0.002) {
-    vec2 dir = v / max(vl, 1e-4);
-    vec2 tailP = pd - dir * 0.020;
-    col += orbTint * exp(-dot(tailP, tailP) * 180.0) * min(vl, 1.5) * 0.06 * (1.0 - 0.75 * uPress);
+    vec2 v = uPointerVel;
+    float vl = length(v);
+    if (vl > 0.002) {
+      vec2 dir = v / max(vl, 1e-4);
+      vec2 tailP = pd - dir * 0.020;
+      col += orbTint * exp(-dot(tailP, tailP) * 180.0) * min(vl, 1.5) * 0.06 * (1.0 - 0.75 * uPress);
+    }
+    col = mix(col, preOrb, uMoonOn);
   }
-  col = mix(col, preOrb, uMoonOn);
 
   // The chroma flare from a tap on the colourful moon, over everything.
   for (int k = 0; k < 3; k++) {
@@ -4318,54 +4360,128 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
 };
 
 
-      function showFallback() {
+      function showFallback(message) {
+        if (message) fallback.querySelector('p').innerHTML = message;
         fallback.classList.add('is-open');
       }
 
-      function compile(type, source) {
-        var shader = gl.createShader(type);
-        gl.shaderSource(shader, source);
-        gl.compileShader(shader);
-        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-          var log = gl.getShaderInfoLog(shader);
-          gl.deleteShader(shader);
-          throw new Error(log || 'shader error');
-        }
-        return shader;
+      // Shaders are built without waiting where the browser allows it
+      // (KHR_parallel_shader_compile): the page paints and stays live while
+      // the GPU's compiler works. Asking for a program's status before it is
+      // built blocks until it is, so finishProgram only runs once
+      // programReady says so (or once whenBuilt has given up waiting).
+      // The extension is turned on only once every program is linked:
+      // Chrome writes a program to its shader cache on disk only if it was
+      // linked with the extension still off. Linked after, it stays in
+      // memory, and every new browser session builds it cold again.
+      var canPoll = (gl.getSupportedExtensions() || []).indexOf('KHR_parallel_shader_compile') >= 0;
+      var parallelBuild = null;
+
+      function startProgram(vsSource, fsSource) {
+        var vs = gl.createShader(gl.VERTEX_SHADER);
+        gl.shaderSource(vs, vsSource);
+        gl.compileShader(vs);
+        var fs = gl.createShader(gl.FRAGMENT_SHADER);
+        gl.shaderSource(fs, fsSource);
+        gl.compileShader(fs);
+        var p = gl.createProgram();
+        gl.attachShader(p, vs);
+        gl.attachShader(p, fs);
+        gl.linkProgram(p);
+        return { p: p, vs: vs, fs: fs };
       }
 
-      var program;
-      try {
-        var vs = compile(gl.VERTEX_SHADER, vertexSource);
-        var fs = compile(gl.FRAGMENT_SHADER, fragmentSource);
-        program = gl.createProgram();
-        gl.attachShader(program, vs);
-        gl.attachShader(program, fs);
-        gl.linkProgram(program);
-        gl.deleteShader(vs);
-        gl.deleteShader(fs);
-        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-          throw new Error(gl.getProgramInfoLog(program) || 'link error');
+      function programReady(job) {
+        return !parallelBuild || gl.getProgramParameter(job.p, parallelBuild.COMPLETION_STATUS_KHR);
+      }
+
+      // The built program, or an Error carrying the compiler's log.
+      function finishProgram(job) {
+        var ok = gl.getProgramParameter(job.p, gl.LINK_STATUS);
+        var log = ok ? '' : (gl.getShaderInfoLog(job.vs) || '') + (gl.getShaderInfoLog(job.fs) || '') + (gl.getProgramInfoLog(job.p) || '');
+        gl.deleteShader(job.vs);
+        gl.deleteShader(job.fs);
+        if (!ok) {
+          gl.deleteProgram(job.p);
+          throw new Error(log || 'shader build error');
         }
+        return job.p;
+      }
+
+      // Resolves once every job is built, polling without blocking. After
+      // limit ms it stops waiting politely and finishProgram blocks instead:
+      // a headless check runs on virtual time, where the polls race ahead of
+      // the real compiler. The first poll is a timer, not at once, so the
+      // page gets to paint even when the build itself is going to block.
+      function whenBuilt(jobs, limit) {
+        return new Promise(function (resolve) {
+          var t0 = performance.now();
+          function poll() {
+            if (jobs.every(programReady) || performance.now() - t0 > limit) resolve();
+            else setTimeout(poll, 16);
+          }
+          setTimeout(poll, parallelBuild ? 16 : 50);
+        });
+      }
+
+      // The scene's shader comes in two builds. The full one has the pines
+      // (their creatures, the lantern) and the void; the light one leaves
+      // them out. With an empty shader cache the full build took ~24 s on a
+      // fast PC (Direct3D's compiler, nearly all of it the pines) and the
+      // light one ~2 s, so the sky goes up on the light build while the full
+      // one builds in the background, and the pines fade in once it is
+      // ready. A warm cache builds both in a blink, and then the full one is
+      // used from the first frame. With the void on at the start, the sky
+      // shows until the full build is in and then the void fades in. Without
+      // KHR_parallel_shader_compile there is no background to build in, so
+      // only the full build is made.
+      function sceneSource(full) {
+        return fragmentSource.replace('#version 300 es\n', '#version 300 es\n#define VD_FULL ' + (full ? 1 : 0) + '\n');
+      }
+      // ?check (tools\smoke-check.ps1) builds both, whatever the browser
+      // supports, and waits for the full one before the first frame. The
+      // check's headless software GPU has no background builds, so without
+      // it the light build, the one most browsers start on, went unchecked.
+      var startCheck = /[?&]check(?:[=&]|$)/.test(location.search);
+      var sceneFirstFull = !canPoll && !startCheck;
+      var buildStart = performance.now();
+      var sceneJob = startProgram(vertexSource, sceneSource(sceneFirstFull));
+      var particleJob = startProgram(particleVertexSource, particleFragmentSource);
+      var shardJob = startProgram(shardVertexSource, shardFragmentSource);
+      var flowJobs = gl.getExtension('EXT_color_buffer_float') ? {
+        vel: startProgram(vertexSource, velSource),
+        map: startProgram(vertexSource, mapSource),
+        view: startProgram(vertexSource, viewSource)
+      } : null;
+      // The full build is linked now as well (last, so a compiler that takes
+      // one program at a time does the light one first), before the
+      // extension goes on, so that it too is kept on disk.
+      var sceneFullJob = sceneFirstFull ? null : startProgram(vertexSource, sceneSource(true));
+      if (canPoll) parallelBuild = gl.getExtension('KHR_parallel_shader_compile');
+      await whenBuilt([sceneJob, particleJob, shardJob].concat(flowJobs ? [flowJobs.vel, flowJobs.map, flowJobs.view] : []), 6000);
+
+      var program;
+      // The builds of the scene's shader: { p: program, u: its uniforms }.
+      var sceneLite = null;
+      var sceneFull = null;
+      var sceneFullFailed = false;
+      try {
+        program = finishProgram(sceneJob);
       } catch (err) {
         if (window.console) console.error(err);
-        showFallback();
+        document.body.setAttribute('data-builds', (sceneFirstFull ? 'full' : 'light') + ' failed');
+        // WebGL2 is there (getContext worked); it's this GPU that could not
+        // build the scene's shader, so say that rather than "needs WebGL2".
+        showFallback('This device could not build the scene.<br>Try reloading, or another browser.');
         return;
       }
+      // Built that fast, the cache was warm: the full build is a moment
+      // away, so wait for it and start with the pines in place.
+      if (sceneFullJob && performance.now() - buildStart < 500) await whenBuilt([sceneFullJob], 1500);
 
       particleProgram = null;
       try {
-        var pvs = compile(gl.VERTEX_SHADER, particleVertexSource);
-        var pfs = compile(gl.FRAGMENT_SHADER, particleFragmentSource);
-        particleProgram = gl.createProgram();
-        gl.attachShader(particleProgram, pvs);
-        gl.attachShader(particleProgram, pfs);
-        gl.linkProgram(particleProgram);
-        gl.deleteShader(pvs);
-        gl.deleteShader(pfs);
-        if (!gl.getProgramParameter(particleProgram, gl.LINK_STATUS)) {
-          throw new Error(gl.getProgramInfoLog(particleProgram) || 'particle link error');
-        }
+        particleProgram = finishProgram(particleJob);
         particleAttribs.pos = gl.getAttribLocation(particleProgram, 'aPos');
         particleAttribs.size = gl.getAttribLocation(particleProgram, 'aSize');
         particleAttribs.bright = gl.getAttribLocation(particleProgram, 'aBright');
@@ -4402,23 +4518,15 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         gl.enableVertexAttribArray(particleAttribs.look);
         gl.vertexAttribPointer(particleAttribs.look, 2, gl.FLOAT, false, stride, 16);
         gl.bindVertexArray(vao);
-        initParticles();
       }
+      // The motes are simulated even if their program failed to build: the
+      // frame and the moon's game read them, they just aren't drawn.
+      initParticles();
 
       // The moon's shards of light: without them the cover still breaks,
       // only nothing flies off.
       try {
-        var svs = compile(gl.VERTEX_SHADER, shardVertexSource);
-        var sfs = compile(gl.FRAGMENT_SHADER, shardFragmentSource);
-        shardProgram = gl.createProgram();
-        gl.attachShader(shardProgram, svs);
-        gl.attachShader(shardProgram, sfs);
-        gl.linkProgram(shardProgram);
-        gl.deleteShader(svs);
-        gl.deleteShader(sfs);
-        if (!gl.getProgramParameter(shardProgram, gl.LINK_STATUS)) {
-          throw new Error(gl.getProgramInfoLog(shardProgram) || 'shard link error');
-        }
+        shardProgram = finishProgram(shardJob);
         shardUniforms.res = gl.getUniformLocation(shardProgram, 'uRes');
         shardUniforms.time = gl.getUniformLocation(shardProgram, 'uTime');
         shardUniforms.dim = gl.getUniformLocation(shardProgram, 'uDim');
@@ -4458,7 +4566,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
       var flowOK = false;
       var flow = null;
       try {
-        if (gl.getExtension('EXT_color_buffer_float')) flow = initFlow();
+        if (flowJobs) flow = initFlow();
         flowOK = !!flow;
       } catch (err) {
         if (window.console) console.warn(err);
@@ -4466,16 +4574,8 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
       }
 
       function initFlow() {
-        function prog(src) {
-          var a = compile(gl.VERTEX_SHADER, vertexSource);
-          var b = compile(gl.FRAGMENT_SHADER, src);
-          var pr = gl.createProgram();
-          gl.attachShader(pr, a);
-          gl.attachShader(pr, b);
-          gl.linkProgram(pr);
-          gl.deleteShader(a);
-          gl.deleteShader(b);
-          if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr) || 'flow link error');
+        function prog(job) {
+          var pr = finishProgram(job);
           var names = ['uGrid', 'uExt', 'uDt', 'uTime', 'uDrift', 'uSplatA', 'uSplatB', 'uSplats', 'uLights', 'uVel', 'uMap', 'uRelax', 'uMoonZone'];
           var u = {};
           names.forEach(function (n) { u[n] = gl.getUniformLocation(pr, n); });
@@ -4501,9 +4601,9 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           return { tex: tex, fb: fb };
         }
         var f = {
-          vel: prog(velSource),
-          map: prog(mapSource),
-          view: prog(viewSource),
+          vel: prog(flowJobs.vel),
+          map: prog(flowJobs.map),
+          view: prog(flowJobs.view),
           v: [target(0), target(0)],
           m: [target(0, true), target(0, true)],
           sky: target(1),
@@ -4527,52 +4627,146 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         return f;
       }
 
-      var uniforms = {
-        res: gl.getUniformLocation(program, 'uRes'),
-        time: gl.getUniformLocation(program, 'uTime'),
-        pointer: gl.getUniformLocation(program, 'uPointer'),
-        pointerVel: gl.getUniformLocation(program, 'uPointerVel'),
-        press: gl.getUniformLocation(program, 'uPress'),
-        pal: gl.getUniformLocation(program, 'uPal'),
-        marks: gl.getUniformLocation(program, 'uMarks'),
-        mask: gl.getUniformLocation(program, 'uMask'),
-        shocks: gl.getUniformLocation(program, 'uShocks'),
-        veil: gl.getUniformLocation(program, 'uVeil'),
-        lights: gl.getUniformLocation(program, 'uLights'),
-        ink: gl.getUniformLocation(program, 'uInk'),
-        inkCurve: gl.getUniformLocation(program, 'uInkCurve'),
-        erode: gl.getUniformLocation(program, 'uErode'),
-        ride: gl.getUniformLocation(program, 'uRide'),
-        travel: gl.getUniformLocation(program, 'uTravel'),
-        pines: gl.getUniformLocation(program, 'uPines'),
-        sky: gl.getUniformLocation(program, 'uSky'),
-        drift: gl.getUniformLocation(program, 'uDrift'),
-        flow: gl.getUniformLocation(program, 'uFlow'),
-        flowOn: gl.getUniformLocation(program, 'uFlowOn'),
-        wind: gl.getUniformLocation(program, 'uWind'),
-        moonOn: gl.getUniformLocation(program, 'uMoonOn'),
-        fly: gl.getUniformLocation(program, 'uFly'),
-        flyB: gl.getUniformLocation(program, 'uFlyB'),
-        view: gl.getUniformLocation(program, 'uView'),
-        scope: gl.getUniformLocation(program, 'uScope'),
-        probe: gl.getUniformLocation(program, 'uProbe'),
-        quarry: gl.getUniformLocation(program, 'uQuarry'),
-        quarryB: gl.getUniformLocation(program, 'uQuarryB'),
-        saucer: gl.getUniformLocation(program, 'uSaucer'),
-        saucerB: gl.getUniformLocation(program, 'uSaucerB'),
-        glint: gl.getUniformLocation(program, 'uGlint'),
-        flash: gl.getUniformLocation(program, 'uFlash'),
-        moonCycle: gl.getUniformLocation(program, 'uMoonCycle'),
-        moonCells: gl.getUniformLocation(program, 'uMoonCells'),
-        moonCrack: gl.getUniformLocation(program, 'uMoonCrack'),
-        chroma: gl.getUniformLocation(program, 'uChroma'),
-        lamp: gl.getUniformLocation(program, 'uLamp'),
-        skyDark: gl.getUniformLocation(program, 'uSkyDark')
-      };
+      // A build's uniforms. The light build has no pines or void, so theirs
+      // come back null there, and setting a null location does nothing.
+      function sceneUniforms(p) {
+        var names = {
+          res: 'uRes', time: 'uTime', pointer: 'uPointer', pointerVel: 'uPointerVel', press: 'uPress',
+          pal: 'uPal', mask: 'uMask', shocks: 'uShocks', veil: 'uVeil', lights: 'uLights',
+          ink: 'uInk', inkCurve: 'uInkCurve', erode: 'uErode', ride: 'uRide', travel: 'uTravel',
+          pines: 'uPines', sky: 'uSky', drift: 'uDrift', flow: 'uFlow', flowOn: 'uFlowOn',
+          wind: 'uWind', moonOn: 'uMoonOn', fly: 'uFly', flyB: 'uFlyB', view: 'uView',
+          scope: 'uScope', probe: 'uProbe', quarry: 'uQuarry', quarryB: 'uQuarryB',
+          saucer: 'uSaucer', saucerB: 'uSaucerB', glint: 'uGlint', flash: 'uFlash',
+          moonCycle: 'uMoonCycle', moonCells: 'uMoonCells', moonCrack: 'uMoonCrack',
+          chroma: 'uChroma', lamp: 'uLamp', skyDark: 'uSkyDark'
+        };
+        var u = {};
+        for (var k in names) u[k] = gl.getUniformLocation(p, names[k]);
+        return u;
+      }
 
-      var markData = new Float32Array(MAX_MARKS * 4);
+      var uniforms = sceneUniforms(program);
+      if (sceneFirstFull) sceneFull = { p: program, u: uniforms };
+      else sceneLite = { p: program, u: uniforms };
+      if (sceneFullJob && (startCheck || programReady(sceneFullJob))) finishSceneFull();
+      reportBuilds();
+
+      function finishSceneFull() {
+        try {
+          var p = finishProgram(sceneFullJob);
+          sceneFull = { p: p, u: sceneUniforms(p) };
+        } catch (err) {
+          // The light build carries on: the sky without the pines or the void.
+          if (window.console) console.warn(err);
+          sceneFullFailed = true;
+        }
+        sceneFullJob = null;
+        reportBuilds();
+      }
+
+      // The builds so far, on <body data-builds> for the start check and for
+      // DevTools: "light, full building", then "light, full"; "full" alone
+      // where there are no background builds; "full failed" if it did.
+      function reportBuilds() {
+        var parts = [];
+        if (sceneLite) parts.push('light');
+        if (sceneFull) parts.push('full');
+        else if (sceneFullFailed) parts.push('full failed');
+        else if (sceneFullJob) parts.push('full building');
+        document.body.setAttribute('data-builds', parts.join(', '));
+      }
+
+      // Each frame: take the full build once it is built, and pick the build
+      // to draw with. The pines and the void wait for the full build. Asking
+      // whether it is built is a round trip to the GPU process, so only a
+      // few times a second.
+      var sceneBuildAsk = 0;
+      function stepSceneBuild(now) {
+        if (!sceneFullJob || now < sceneBuildAsk) return;
+        sceneBuildAsk = now + 200;
+        if (programReady(sceneFullJob)) finishSceneFull();
+      }
+
+      function selectScene() {
+        var full = sceneFull && (ride || rideAmount > 0 || !sky || skyAmount < 1 || !sceneLite);
+        var s = full ? sceneFull : (sceneLite || sceneFull);
+        if (s.p === program) return;
+        program = s.p;
+        uniforms = s.u;
+        // The palette and the ink are only sent when they change, so a
+        // newly chosen build needs them once.
+        writePalette();
+        writeInk();
+      }
+
       var paletteLinear = new Float32Array(15);
       var marks = [];
+
+      // How dark the void's marks make the dust at a point: the sum of
+      // opacity * exp(-1.5 (d / r)^2), r = max(0.045, 2.3 rNow), over the
+      // marks. That is every mark for every mote: up to ~600k pairs a frame
+      // after some painting, ~24 ms on a fast PC as first written. So
+      // prepareMarkDark lays the marks out once a frame (x, y, the exponent's
+      // scale, opacity), and markDarkAt skips every mark at once for a mote
+      // outside all their reach, skips a mark where it adds under a
+      // millionth of its opacity (exponent past MARK_DARK_CUT), reads exp
+      // from a table (linear between entries: off by under 3e-5 of the
+      // value), and stops once the mote is as dark as it gets
+      // (MARK_DARK_GAIN, in updateParticles).
+      var MARK_DARK_CUT = 14;
+      var MARK_DARK_GAIN = 2.1;
+      var EXP_STEPS = 1024;
+      var expPerUnit = EXP_STEPS / MARK_DARK_CUT;
+      var expTable = new Float64Array(EXP_STEPS + 2);
+      for (var ei = 0; ei < expTable.length; ei++) expTable[ei] = Math.exp(-ei / expPerUnit);
+      var markDark = new Float64Array(MAX_MARKS * 4);
+      var markDarkLen = 0;
+      var markDarkBox = [0, 0, 0, 0];
+
+      function prepareMarkDark() {
+        var n = 0;
+        var x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+        for (var i = 0; i < marks.length && n < markDark.length; i++) {
+          var m = marks[i];
+          if (!(m.opacity > 0)) continue;
+          var mr = Math.max(0.045, m.rNow * 2.3);
+          var k = 1.5 / (mr * mr);
+          var reach = Math.sqrt(MARK_DARK_CUT / k);
+          markDark[n] = m.x;
+          markDark[n + 1] = m.y;
+          markDark[n + 2] = k * expPerUnit;   // squared distance to table steps
+          markDark[n + 3] = m.opacity;
+          n += 4;
+          x0 = Math.min(x0, m.x - reach);
+          x1 = Math.max(x1, m.x + reach);
+          y0 = Math.min(y0, m.y - reach);
+          y1 = Math.max(y1, m.y + reach);
+        }
+        markDarkLen = n;
+        markDarkBox[0] = x0;
+        markDarkBox[1] = y0;
+        markDarkBox[2] = x1;
+        markDarkBox[3] = y1;
+      }
+
+      function markDarkAt(x, y) {
+        if (x < markDarkBox[0] || x > markDarkBox[2] || y < markDarkBox[1] || y > markDarkBox[3]) return 0;
+        var dark = 0;
+        for (var i = 0; i < markDarkLen; i += 4) {
+          var dx = x - markDark[i];
+          var dy = y - markDark[i + 1];
+          var t = (dx * dx + dy * dy) * markDark[i + 2];
+          if (t < EXP_STEPS) {
+            var j = t | 0;
+            var lo = expTable[j];
+            dark += markDark[i + 3] * (lo + (expTable[j + 1] - lo) * (t - j));
+            if (dark * MARK_DARK_GAIN >= 1) break;
+          }
+        }
+        return dark;
+      }
+
       var moodIndex = 0;
       var paletteFrom;
       var paletteTo;
@@ -4602,7 +4796,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
       var nextPulse = time + 7 + Math.random() * 5;
       var stillMode = false;
       var last = 0;
-      var running = true;
+      var running = !contextLost;   // false if the context was lost while the shaders built
       var raf = 0;
       var hintTimer = 0;
       var engaged = false;
@@ -4659,7 +4853,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         paletteTo = mood.colors.map(hexToRgb);
         paletteMix = instant ? 1 : 0;
         moodName.textContent = mood.id;
-        moodButton.setAttribute('aria-label', 'mood: ' + mood.id + ' â€” change the mood');
+        moodButton.setAttribute('aria-label', 'mood: ' + mood.id + ' — change the mood');
         moodDot.style.background = 'linear-gradient(140deg, ' + mood.colors[0] + ', ' + mood.colors[2] + ' 56%, ' + mood.colors[4] + ')';
         writePalette();
         audio.setMood(mood.id);
@@ -4677,7 +4871,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         paletteTo = mood.colors.map(hexToRgb);
         paletteMix = 1;
         moodName.textContent = mood.id;
-        moodButton.setAttribute('aria-label', 'mood: ' + mood.id + ' â€” change the mood');
+        moodButton.setAttribute('aria-label', 'mood: ' + mood.id + ' — change the mood');
         moodDot.style.background = 'linear-gradient(140deg, ' + mood.colors[0] + ', ' + mood.colors[2] + ' 56%, ' + mood.colors[4] + ')';
         writePalette();
         audio.setMood(mood.id);
@@ -4761,11 +4955,13 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         };
       }
 
+      // Returns one shared object (up to MAX_MARKS calls a frame): read it
+      // before the next call.
+      var flowHere = { x: 0, y: 0 };
       function flowAt(x, y, t) {
-        return {
-          x: Math.sin(y * 1.6 + t * 0.10) + 0.45 * Math.cos((x + y) * 1.3 - t * 0.07),
-          y: Math.cos(x * 1.4 - t * 0.08) + 0.45 * Math.sin((x - y) * 1.7 + t * 0.06)
-        };
+        flowHere.x = Math.sin(y * 1.6 + t * 0.10) + 0.45 * Math.cos((x + y) * 1.3 - t * 0.07);
+        flowHere.y = Math.cos(x * 1.4 - t * 0.08) + 0.45 * Math.sin((x - y) * 1.7 + t * 0.06);
+        return flowHere;
       }
 
 
@@ -4824,7 +5020,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
       // while a finger is down it breathes the cloud back from its face, so a
       // clearing opens around it wherever it comes to rest.
       function moonGusts() {
-        if (moonAmount < 0.05 || !sky || !flowOK) return;
+        if (moonAmount < 0.05 || !skyShown() || !flowOK) return;
         var sp = Math.hypot(moonVel.x, moonVel.y);
         if (sp > 0.015) {
           addGust(pointer.x, pointer.y, moonVel.x * MOON_PUSH, moonVel.y * MOON_PUSH,
@@ -4975,7 +5171,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         gl.uniform1i(u.uMap, 1);
         gl.uniform1f(u.uRelax, relax);
         gl.uniform4f(u.uMoonZone, pointer.x, pointer.y, MOON_CLEAR_REACH,
-          sky && moonMode ? (MOON_CLEAR_HOLD - 1) * moonAmount : 0);
+          skyShown() && moonMode ? (MOON_CLEAR_HOLD - 1) * moonAmount : 0);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
 
         u = common(flow.view);
@@ -5012,7 +5208,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
 
       function fadeMask(dt) {
         if (!maskCtx) return;
-        if (sky) { healSky(dt); return; }
+        if (skyShown()) { healSky(dt); return; }
         if (settings.trail >= 7.95) return;
         var life = Math.max(1.5, settings.trail * 16);
         var a = 1 - Math.exp(-dt / life);
@@ -5052,7 +5248,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         if (marks.length >= MAX_MARKS) marks.shift();
         radius *= settings.brush;
         strength *= brushScale();
-        if (!(sky && flowOK)) stampMask(x, y, radius * 1.4, strength * 0.88, false);
+        if (!(skyShown() && flowOK)) stampMask(x, y, radius * 1.4, strength * 0.88, false);
         life = Math.max(1, life * settings.trail);
         marks.push({
           x: x,
@@ -5096,7 +5292,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           );
         }
         addMark(x, y, 0.145, 26, 0.95, 0.18);
-        if (sky && flowOK) addGust(x, y, 0, 0, 0.11 * settings.brush * reach, 0.9 * brushScale(), 1.5, Math.random() * 4);
+        if (skyShown() && flowOK) addGust(x, y, 0, 0, 0.11 * settings.brush * reach, 0.9 * brushScale(), 1.5, Math.random() * 4);
         addPuff(x, y, 0, 0, 0.14 * settings.brush * reach, 0.9, true);
         addShock(x, y, 0.95, reach);
         burstParticles(x, y, 26, 1.0);
@@ -5345,6 +5541,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
       }
 
       function updateMarks(dt) {
+        var keep = Math.pow(0.985, dt * 60);
         for (var i = marks.length - 1; i >= 0; i--) {
           var s = marks[i];
           var age = time - s.born;
@@ -5353,26 +5550,13 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
             continue;
           }
           var f = flowAt(s.x, s.y, time);
-          s.vx *= Math.pow(0.985, dt * 60);
-          s.vy *= Math.pow(0.985, dt * 60);
+          s.vx *= keep;
+          s.vy *= keep;
           s.x += (f.x * 0.022 + s.vx) * dt;
           s.y += (f.y * 0.022 + s.vy) * dt;
           s.rNow = s.r * (1.0 + s.grow * (1.0 - Math.exp(-age * 1.2)));
           s.opacity = smoothstep(0, 1.2, age) * (1 - smoothstep(s.life - 5, s.life, age)) * s.strength;
         }
-      }
-
-      function uploadMarks() {
-        markData.fill(0);
-        var n = Math.min(marks.length, MAX_MARKS);
-        for (var i = 0; i < n; i++) {
-          var s = marks[i];
-          markData[i * 4] = s.x;
-          markData[i * 4 + 1] = s.y;
-          markData[i * 4 + 2] = s.rNow;
-          markData[i * 4 + 3] = s.opacity;
-        }
-        gl.uniform4fv(uniforms.marks, markData);
       }
 
 
@@ -5695,6 +5879,9 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           }
           for (var k = 0; k < pts.length; k++) pts[k].x += wind;
           // Boxes over runs of STREAM_CHUNK segments; neighbours share an end.
+          // s.ux0..s.uy1: the box round them all, so dust far from the whole
+          // path skips its boxes at once.
+          s.ux0 = 1e9; s.uy0 = 1e9; s.ux1 = -1e9; s.uy1 = -1e9;
           for (var c = 0; c < pts.length; c += STREAM_CHUNK) {
             var end = Math.min(pts.length - 1, c + STREAM_CHUNK);
             var x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
@@ -5706,6 +5893,10 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
               if (pt.y > y1) y1 = pt.y;
             }
             s.boxes.push(c, end, x0 - reach, y0 - reach, x1 + reach, y1 + reach);
+            s.ux0 = Math.min(s.ux0, x0 - reach);
+            s.uy0 = Math.min(s.uy0, y0 - reach);
+            s.ux1 = Math.max(s.ux1, x1 + reach);
+            s.uy1 = Math.max(s.uy1, y1 + reach);
             if (end === pts.length - 1) break;
           }
         }
@@ -5719,6 +5910,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         var n = pts.length;
         var boxes = s.boxes;
         var best = 1e9;
+        if (px < s.ux0 || py < s.uy0 || px > s.ux1 || py > s.uy1) return false;
         if (n === 1) {
           var P = pts[0];
           if (!boxes.length || px < boxes[2] || py < boxes[3] || px > boxes[4] || py > boxes[5]) return false;
@@ -5830,6 +6022,9 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         var lampNow = lamp && skyOn ? lampLightNow() * rideAmount : 0;
         var lampAt = lampNow > 0 ? lampHead() : null;
         var drinks = moonDrinks();
+        var energyKeep = Math.pow(0.55, dt * 60);
+        var flashKeep = Math.pow(0.88, dt * 60);
+        if (skyAmount < 0.999) prepareMarkDark();
         for (var i = 0; i < activeParticles; i++) {
           var p = particles[i];
           // A mote sinking into the moon: a spark that rides the rim with the
@@ -5909,7 +6104,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
               // Inside: carried along the path.
               var inside = 1 - smoothstep(streamCore * 0.75, streamCore * 1.2, sdist);
               if (inside > 0) {
-                var stl = Math.hypot(streamHit.tx, streamHit.ty) + 1e-6;
+                var stl = Math.sqrt(streamHit.tx * streamHit.tx + streamHit.ty * streamHit.ty) + 1e-6;
                 var flowSp = Math.min(STREAM_FLOW_MAX, STREAM_FLOW_MIN + streamHit.sp * STREAM_CARRY) * vscale;
                 var cg = Math.min(1, inside * life * STREAM_GRIP * dt);
                 p.vx += (streamHit.tx / stl * flowSp - p.vx) * cg;
@@ -5928,7 +6123,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
             if (age < 0 || age > SHOCK_LIFE * s.reach) continue;
             var dx = px - s.x;
             var dy = py - s.y;
-            var dist = Math.hypot(dx, dy);
+            var dist = Math.sqrt(dx * dx + dy * dy);
             var width = 0.070 + age * 0.060;
             var off = (dist - age * 0.82) / width;
             if (off > 3 || off < -3) continue;
@@ -5959,7 +6154,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
             if (aa < 0 || aa > 2.4) continue;
             var adx = px - a.x;
             var ady = py - a.y;
-            var adist = Math.hypot(adx, ady);
+            var adist = Math.sqrt(adx * adx + ady * ady);
             if (adist > 1.0) continue;
             var falloff = Math.exp(-aa * 0.72) * a.strength * (1.0 - smoothstep(0.18, 1.0, adist));
             var ainv = 1 / (adist + 0.0001);
@@ -5975,7 +6170,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
             p.flash = Math.max(p.flash, falloff * 0.5);
             if (falloff > 0.25) p.steer = time + STEER_HOLD;
           }
-          var g = Math.hypot(gx, gy);
+          var g = Math.sqrt(gx * gx + gy * gy);
           if (g > GATHER_PULL) { gx *= GATHER_PULL / g; gy *= GATHER_PULL / g; }
           ax += gx;
           ay += gy;
@@ -6012,7 +6207,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           // nearer motes fall behind faster.
           p.vy -= 0.12 * rideAmount * settings.pace * (1 + skyAmount * (1.6 * near - 0.45)) * dt;
 
-          var speed = Math.hypot(p.vx, p.vy);
+          var speed = Math.sqrt(p.vx * p.vx + p.vy * p.vy);
           var damp = Math.exp(-(DUST_DRAG + DUST_DRAG_FAST * speed + extraDrag) * dt);
           if (speed * damp > DUST_MAX_SPEED) damp = DUST_MAX_SPEED / speed;
           p.vx *= damp;
@@ -6025,8 +6220,8 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           if (p.y < -0.08) p.y = 1.08;
           if (p.y > 1.08) p.y = -0.08;
 
-          p.energy *= Math.pow(0.55, dt * 60);
-          p.flash *= Math.pow(0.88, dt * 60);
+          p.energy *= energyKeep;
+          p.flash *= flashKeep;
           p.fade = Math.min(1, p.fade + dt * 4.0);
 
           var psx = (p.x - 0.5) * 2.0 * ext.x;
@@ -6036,7 +6231,9 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           if (skyOn) {
             // Moonlight scatters off dust seen near the moon.
             if (moonLight > 0) {
-              var mdist = Math.hypot(psx - pointer.x, psy - pointer.y);
+              var mdx = psx - pointer.x;
+              var mdy = psy - pointer.y;
+              var mdist = Math.sqrt(mdx * mdx + mdy * mdy);
               p.lit = moonLight * moonGlowUp * Math.exp(-Math.max(0, mdist - MOON_R) / MOTE_MOON_REACH);
               // The full moon's cover: any mote that comes in across the rim
               // fast enough (against the moon's own motion) strikes the face
@@ -6108,16 +6305,8 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           // In the void, dust inside a dark stroke is hidden. Under the sky a
           // stroke is wind, and the dust in it is what shows the wind.
           var dark = 0;
-          if (skyAmount < 0.999) {
-            for (var mi = 0; mi < marks.length; mi++) {
-              var mm = marks[mi];
-              var mr = Math.max(0.045, mm.rNow * 2.3);
-              var md = Math.hypot(psx - mm.x, psy - mm.y);
-              var mq = md / mr;
-              dark += mm.opacity * Math.exp(-mq * mq * 1.5);
-            }
-          }
-          p.dark = Math.min(1, dark * 2.1) * (1 - skyAmount);
+          if (skyAmount < 0.999) dark = markDarkAt(psx, psy);
+          p.dark = Math.min(1, dark * MARK_DARK_GAIN) * (1 - skyAmount);
         }
       }
 
@@ -6398,6 +6587,13 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         }
       }
 
+      // The sky is on screen while it is on, and also while the void waits
+      // for the full build (selectScene): the brush and the wind follow what
+      // is shown, so a stroke then is wind, not darkness painted on the sky.
+      function skyShown() {
+        return sky || !sceneFull;
+      }
+
       function setSky(on, quiet) {
         sky = !!on;
         skyHealAcc = 0;
@@ -6427,9 +6623,25 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
       var perfAvg = 16.7;
       var perfFrames = 0;
       var perfCool = 0;
+      // How long the last frame's own script took (ms), set at its end.
+      var frameCpu = 0;
+      // How many frames in a row have taken over 120 ms.
+      var perfSlowRun = 0;
       function adaptRenderScale(ms) {
-        // Ignore stalls (tab switches, GC hitches) and the first frames.
-        if (ms <= 0 || ms > 120) return;
+        // Ignore a lone stall (a tab switch, a GC hitch), the first frames,
+        // and frames held up by their own script rather than the GPU: a
+        // smaller canvas cannot speed those up. (The void's dust, before it
+        // learned to skip far marks, shrank the canvas to a third on a fast
+        // PC.) Five slow frames in a row are the device itself, though, and
+        // count as 120 ms: ignored, they kept a phone at 7 fps for minutes.
+        // Not while the full build is being made, which can hold the GPU up
+        // for a while and then passes.
+        if (ms <= 0) return;
+        if (ms > 120) {
+          if (sceneFullJob || ++perfSlowRun < 5) return;
+          ms = 120;
+        } else perfSlowRun = 0;
+        if (frameCpu > ms * 0.75) return;
         perfAvg += (ms - perfAvg) * 0.06;
         if (++perfFrames < 45 || --perfCool > 0) return;
         var next = renderScale;
@@ -7803,6 +8015,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
 
       function frame(now) {
         if (!running) return;
+        var frameStart = performance.now();
         raf = requestAnimationFrame(frame);
         if (!last) last = now;
         var dt = (now - last) / 1000;
@@ -7831,16 +8044,22 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         if (Math.abs(moonAmount - (moonMode ? 1 : 0)) < 0.001) moonAmount = moonMode ? 1 : 0;
         moonGusts();
 
+        stepSceneBuild(frameStart);
         // The pines keep passing while the ride fades in and out.
         rideAmount += ((ride ? 1 : 0) - rideAmount) * Math.min(1, dt * 1.3);
         if (rideAmount < 0.001 && !ride) rideAmount = 0;
+        // The light build has no pines: the ride waits for the full one.
+        if (!sceneFull) rideAmount = 0;
         // Through the camera the ride slows to a crawl, so a creature can be followed.
         if (rideAmount > 0) travel += dt * 0.16 * settings.pace * (reduceMotion ? 0.35 : 1) * (1 - 0.8 * scopeAmount);
 
         // The wind only blows under the sky; the void keeps its mask still.
         skyAmount += ((sky ? 1 : 0) - skyAmount) * Math.min(1, dt * 1.1);
         if (Math.abs(skyAmount - (sky ? 1 : 0)) < 0.001) skyAmount = sky ? 1 : 0;
+        // Nor has it the void.
+        if (!sceneFull) skyAmount = 1;
         drift += dt * SKY_WIND * skyAmount * (reduceMotion ? 0.35 : 1);
+        selectScene();
 
         if (paletteMix < 1) {
           paletteMix = Math.min(1, paletteMix + dt / 0.95);
@@ -7861,7 +8080,6 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         uploadMask();
         stepFlow(dt);
         gl.useProgram(program);
-        uploadMarks();
         gl.uniform4fv(uniforms.shocks, shockData);
         gl.uniform4fv(uniforms.lights, lightData);
         gl.activeTexture(gl.TEXTURE0);
@@ -7906,6 +8124,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
         drawShards();
 
         if (!document.body.classList.contains('ready')) document.body.classList.add('ready');
+        frameCpu = performance.now() - frameStart;
       }
 
       canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
@@ -8084,7 +8303,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
               paintAt(from.x + (pos.x - from.x) * f, from.y + (pos.y - from.y) * f, true, state);
             }
             paintAt(pos.x, pos.y, false, state);
-            if (sky && flowOK) gustAt(pos.x, pos.y, state);
+            if (skyShown() && flowOK) gustAt(pos.x, pos.y, state);
           }
         }
         syncActiveState();
@@ -8327,7 +8546,7 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           running = false;
           cancelAnimationFrame(raf);
           audio.suspend();
-        } else if (!running) {
+        } else if (!running && !contextLost) {
           running = true;
           last = 0;
           audio.resume();
@@ -8807,9 +9026,9 @@ VoidAudio.prototype._impulse = function (seconds, decay) {
           small: 'Sizes particleData (MAX_PARTICLES \u00d7 3 \u00d7 PARTICLE_FLOATS floats) and the particle GPU buffer.',
           large: 'Raising it needs a reload; everything else follows the particles setting.' },
         { n: 'MAX_MARKS', g: 'struct', ro: true,
-          what: 'How many recent marks the shader sees.',
-          small: 'addMark shifts the oldest off; uploadMarks fills uMarks.',
-          large: 'Must match uniform vec4 uMarks[512] in the shader. Note it does not limit the darkness itself, which lives in the mask.' },
+          what: 'How many recent marks are kept (for the sound and the void’s dust).',
+          small: 'addMark shifts the oldest off; updateMarks drifts and fades them.',
+          large: 'The shader no longer reads marks, so this is CPU-side only. It does not limit the darkness itself, which lives in the mask.' },
         { n: 'MAX_SHOCKS', g: 'struct', ro: true,
           what: 'How many ripple rings can exist at once.',
           small: 'Sizes shockData; addShock drops the oldest.', large: 'Must match uShocks[8] in the shader.' },
